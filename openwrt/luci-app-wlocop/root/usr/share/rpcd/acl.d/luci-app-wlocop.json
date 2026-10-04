@@ -1,0 +1,13 @@
+{
+  "luci-app-wlocop": {
+    "description": "Grants access to the WLOC virtual-location service configuration (UCI + local wlocop CLI for coordinates)",
+    "read": {
+      "uci": [ "wlocop" ],
+      "ubus": [ "luci" ]
+    },
+    "write": {
+      "uci": [ "wlocop" ],
+      "ubus": [ "luci" ]
+    }
+  }
+}

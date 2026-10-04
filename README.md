@@ -1,0 +1,101 @@
+# luci-ly-wlocop
+
+OpenWrt 路由器端 **Apple WLOC 网络定位虚拟定位**。把 [wloc](https://github.com/) 的「Apple 网络定位虚拟定位」能力移植到路由器：
+路由器自签 CA → 劫持 `gs-loc.apple.com` → TLS 终结 + 反向代理真实 Apple → 改写 WLOC 响应里的坐标。
+
+**iPhone 无需装任何代理 App**，全屋设备统一生效（仅改网络定位，GPS 强信号无效）。
+
+> 本项目是私有仓库，仅含源码与项目文件；预编译二进制见 [Releases](../../releases)，或自行按下方交叉编译。
+
+---
+
+## 它是怎么工作的
+
+```
+iPhone ──DNS 被劫持──> gs-loc.apple.com 解析到路由器 LAN IP
+iPhone ──HTTPS:443──> 路由器 wlocop (持 CA 签发的 gs-loc.apple.com 证书)
+wlocop ──真实请求转发──> 真·gs-loc.apple.com (走独立上游 DNS 1.1.1.1, 绕过本机劫持)
+真·Apple 返回 WLOC protobuf ──patchWloc() 改写坐标──> 回给 iPhone
+```
+
+只动 `gs-loc.apple.com` / `gs-loc-cn.apple.com` 两个域名，不碰手机其它 HTTPS 流量（精准单域名劫持）。
+
+**WLOC 响应结构**：protobuf 顶层 field 1=纬度、field 2=经度、field 3=精度，均为 `round(坐标 × 1e8)` 的 varint。改写即解析这些字段、用新坐标重编码、其余字段原样透传。该逻辑提取自原 wloc 的 `dist/wloc.js`（压缩版逆向），见 `wloc_patch.js`（无依赖、已测试）。
+
+---
+
+## 目录结构
+
+```
+wloc-op/
+├── wloc_patch.js            # 从原 wloc 提取的 protobuf 坐标改写逻辑 (纯函数, 已测试)
+├── test_wloc_patch.js       # 上述逻辑的正确性测试
+├── probe_wloc*.py           # 逆向提取 wloc.js 时的探查脚本 (过程记录)
+├── wlocop/                  # Go 服务主体 (纯标准库, 零第三方依赖)
+│   ├── main.go              # TLS 终结 + 反向代理 + patchWloc + 选点页托管 + get/set/clear CLI
+│   ├── main_test.go         # 改写逻辑 / genca 证书链 / 选点页协议 测试
+│   ├── cli_test.go          # CLI 坐标读写测试
+│   ├── selectpage.go        # 内联的 Leaflet 选点页 HTML (提取自 wloc worker/src/page.js)
+│   ├── selectpage.html      # 选点页源文件 (供参考, 已被内联进 selectpage.go)
+│   └── go.mod
+└── openwrt/
+    ├── wlocop/              # OpenWrt 主包 (feeds/package/network/wlocop)
+    │   ├── Makefile         # 按 $(ARCH) 自动选 GO_ARCH (aarch64/arm/mips/mipsel/x86_64)
+    │   ├── files/           # etc/config, init.d, uci-defaults (CA 自签 + dnsmasq 劫持)
+    │   ├── src/             # 自包含 Go 源码副本 (ipk 编译用)
+    │   └── README.md        # 详细构建/安装/信任 CA/联调文档
+    └── luci-app-wlocop/     # LuCI 配置界面包 (feeds/package/luci/luci-app-wlocop)
+        ├── Makefile         # luci.mk
+        ├── root/usr/share/luci/menu.d/luci-app-wlocop.json
+        ├── root/usr/share/rpcd/acl.d/luci-app-wlocop.json
+        └── htdocs/luci-static/resources/view/wlocop.js
+```
+
+---
+
+## 目标架构
+
+代码架构无关（纯 Go 标准库）。Makefile 按 OpenWrt `$(ARCH)` 自动选 Go 目标：
+
+| OpenWrt $(ARCH) | GO_ARCH | 说明 |
+|-----------------|---------|------|
+| aarch64         | arm64   | 64 位 ARM |
+| arm（armv8l/armv7l） | arm (GO_ARM=7) | 32 位 ARM，含 armv8l AArch32 |
+| mips（24Kc）    | mips (softfloat) | |
+| mipsel          | mipsle (softfloat) | |
+| x86_64          | amd64   | x86 软路由 |
+
+也可手动覆盖：`make package/network/wlocop/compile V=s GO_ARCH=arm64`。
+
+---
+
+## 快速上手
+
+完整构建与安装步骤见 `openwrt/wlocop/README.md`（含 Mac 上 SDK 交叉编译 ipk、iPhone 信任 CA、选点页、LuCI 界面用法）。要点：
+
+1. **构建/部署**：Mac 上 `make` 出 `wlocop_*.ipk` + `luci-app-wlocop_*.ipk`，或 `scp` 仓库 Releases 里的预编译 `wlocop_arm` / `wlocop_arm64` 到路由器 `/usr/bin/wlocop`。
+2. **首次启动**：`/etc/init.d/wlocop enable && start` 自动生成 CA/叶子证书 + iOS 安装档，并把两个 `gs-loc` 域名劫持到 LAN IP。
+3. **iPhone 信任 CA**：Safari 开 `http://<LAN_IP>/wlocop-ca.mobileconfig` → 安装 → 设置里「证书信任设置」完全信任。
+4. **设坐标**：路由器 Web「服务 → WLOC 虚拟定位」，或手机开 `https://gs-loc.apple.com/wloc-ui/` 地图选点。
+
+---
+
+## 本地验证（不依赖路由器）
+
+```sh
+cd wlocop
+go test ./...                 # 改写逻辑 / genca 证书链 / 选点页协议 / CLI 坐标 全部测试
+```
+
+---
+
+## 已知限制
+
+- 仅改网络定位（WiFi/基站），GPS 强信号时无效。
+- 仅拦截 `gs-loc.apple.com` / `gs-loc-cn.apple.com`。
+- CA 证书需手动在每台 iPhone 安装并完全信任。
+- 苹果未对 `gs-loc.apple.com` 做证书固定（Surge 模块可用即证明），MITM 技术可行。
+
+## License
+
+MIT

@@ -1,0 +1,28 @@
+#!/bin/sh
+# wlocop 首次启动默认配置:
+#   1) 启用服务
+#   2) 把 gs-loc.apple.com / gs-loc-cn.apple.com 劫持到路由器 LAN IP
+#      (iPhone 对这些域名的请求被导向本机 wlocop:443 做 TLS MITM)
+#   3) 重启 dnsmasq 使劫持生效
+# 注意: 仅劫持这两个域名, 不影响其它 HTTPS 流量。
+
+NAME=wlocop
+
+# 取 LAN IP (兜底 192.168.1.1)
+LAN_IP=$(uci -q get network.lan.ipaddr)
+[ -z "$LAN_IP" ] && LAN_IP="192.168.1.1"
+
+# 启用服务
+uci -q set "$NAME".@$NAME[0].enabled='1' 2>/dev/null || \
+	uci -q set "$NAME.$NAME.enabled='1'"
+uci -q commit "$NAME"
+
+# dnsmasq 劫持 (先去重再加, 幂等, 重刷不堆叠)
+uci -q del_list dhcp.@dnsmasq[0].address="/gs-loc.apple.com/$LAN_IP" 2>/dev/null
+uci -q del_list dhcp.@dnsmasq[0].address="/gs-loc-cn.apple.com/$LAN_IP" 2>/dev/null
+uci -q add_list dhcp.@dnsmasq[0].address="/gs-loc.apple.com/$LAN_IP"
+uci -q add_list dhcp.@dnsmasq[0].address="/gs-loc-cn.apple.com/$LAN_IP"
+uci -q commit dhcp
+/etc/init.d/dnsmasq restart 2>/dev/null
+
+exit 0

@@ -1,0 +1,13 @@
+config wlocop
+	option enabled '1'
+	# 手机连接的监听地址 (被 dnsmasq 劫持到此处)
+	option listen ':443'
+	# 解析真实 Apple 用的上游 DNS, 必须绕过本机 dnsmasq 劫持, 否则自连
+	option upstream_dns '1.1.1.1:53'
+	# 管理 API 监听地址 (LuCI / 选点页状态查询). 暴露到 LAN 前务必设置 admin_token
+	option admin_listen '127.0.0.1:8080'
+	option admin_token ''
+	# 证书/坐标持久化路径 (genca 首次启动自动生成)
+	option cert '/etc/wlocop/gs-loc.apple.com.crt'
+	option key '/etc/wlocop/gs-loc.apple.com.key'
+	option settings '/etc/wlocop/settings.json'

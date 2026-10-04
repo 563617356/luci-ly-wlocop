@@ -1,0 +1,15 @@
+# 预编译二进制 (由 go build 生成, 见 README 交叉编译; 也作为 GitHub Release 附件)
+/wlocop/wlocop
+/wlocop/wlocop.exe
+/wlocop/wlocop_arm
+/wlocop/wlocop_arm64
+/wlocop/wlocop_arm.exe
+/wlocop/wlocop_arm64.exe
+
+# 临时探查/生成脚本
+_*.py
+
+# OS / 编辑器
+.DS_Store
+*.swp
+*.swo

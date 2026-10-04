@@ -1,0 +1,13 @@
+{
+  "admin/services/wlocop": {
+    "title": "WLOC 虚拟定位",
+    "order": 60,
+    "action": {
+      "type": "view",
+      "path": "wlocop"
+    },
+    "depends": {
+      "acl": [ "luci-app-wlocop" ]
+    }
+  }
+}

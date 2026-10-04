@@ -3,11 +3,27 @@
     "description": "Grants access to the WLOC virtual-location service configuration (UCI + local wlocop CLI for coordinates)",
     "read": {
       "uci": [ "wlocop" ],
-      "ubus": [ "luci" ]
+      "ubus": {
+        "luci": [ "*" ],
+        "uci": [ "get", "changes" ],
+        "file": [ "exec", "read", "list", "stat" ]
+      },
+      "file": {
+        "/usr/bin/wlocop": [ "exec" ],
+        "/etc/wlocop/settings.json": [ "read" ]
+      }
     },
     "write": {
       "uci": [ "wlocop" ],
-      "ubus": [ "luci" ]
+      "ubus": {
+        "luci": [ "*" ],
+        "uci": [ "set", "add", "delete", "order", "rename", "apply", "confirm", "changes", "get" ],
+        "file": [ "exec", "read", "list", "stat", "write", "remove" ]
+      },
+      "file": {
+        "/usr/bin/wlocop": [ "exec" ],
+        "/etc/wlocop/settings.json": [ "read", "write" ]
+      }
     }
   }
 }

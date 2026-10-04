@@ -195,8 +195,28 @@ func TestGenCA(t *testing.T) {
 	if strings.Contains(s, "<key>SharedSecret</key>") {
 		t.Fatal("不应存在 SharedSecret: 这会强制 iOS 索要预共享密钥, 与 EAP-MSCHAPv2 冲突")
 	}
-	if !strings.Contains(s, "<key>EAP</key>") || !strings.Contains(s, "MSCHAPv2") {
-		t.Fatal("缺少 EAP-MSCHAPv2 配置")
+	//    历史 bug 2: 账号密码写在 EAP 子字典的 Username/Password 里。EAP dict 的合法键
+	//    只有 NumberOfAuthenticationAttempts / TTLSInnerAuthentication / OuterIdentity,
+	//    其余一律忽略 —— Apple 拿不到凭据, 于是安装描述文件时反向弹出「输入用户名和密码」。
+	//    正确位置是 IKEv2 dict 下的 AuthName / AuthPassword。
+	if !strings.Contains(s, "<key>AuthName</key>") {
+		t.Fatal("IKEv2 payload 缺少 AuthName: iOS 会在安装时弹「输入用户名和密码」")
+	}
+	if !strings.Contains(s, "<key>AuthPassword</key>") {
+		t.Fatal("IKEv2 payload 缺少 AuthPassword: iOS 会在安装时弹「输入用户名和密码」")
+	}
+	if !strings.Contains(s, "<key>PromptForPassword</key>") {
+		t.Fatal("缺少 PromptForPassword=false: iOS 可能绕过内嵌凭据去弹窗索要密码")
+	}
+	// AuthName/AuthPassword 必须位于 <key>IKEv2</key> 之后(即 IKEv2 dict 内部),
+	// 放在 payload 顶层 Apple 不认。
+	iIKEv2 := strings.Index(s, "<key>IKEv2</key>")
+	iAuthName := strings.Index(s, "<key>AuthName</key>")
+	if iIKEv2 < 0 || iAuthName < 0 || iAuthName < iIKEv2 {
+		t.Fatalf("AuthName 必须位于 IKEv2 dict 内部: idx(IKEv2)=%d idx(AuthName)=%d", iIKEv2, iAuthName)
+	}
+	if strings.Contains(s, "<key>Username</key>") {
+		t.Fatal("不应再有 EAP.Username: 该键名 Apple 不识别, 会被忽略")
 	}
 }
 

@@ -725,8 +725,14 @@ func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 // 仅当 DNS 匹配 gs-loc.apple.com/gs-loc-cn.apple.com 时按需连接(OnDemand), 其他流量不走 VPN。
 // 兜底规则用 Ignore 而非 Disconnect: 后者会在用户手动连上 VPN 后又被自动断开,
 // Ignore 表示"不匹配时不改变当前连接状态", 便于手动保持常连。
-// ExtendedAuthEnabled=true 是 EAP 认证的必需开关: 缺失时 iOS 不套用 EAP 字典里的
-// 账号密码, 而在安装/连接阶段弹出"输入共享密钥"输入框, 表现为 VPN 连不上。
+// ExtendedAuthEnabled=true 是 EAP 认证的必需开关: 缺失时 iOS 不套用 EAP 账号密码,
+// 而在安装/连接阶段弹出"输入共享密钥"输入框, 表现为 VPN 连不上。
+// ⚠️ 第二处坑: EAP 账号密码必须放在 IKEv2 dict 下的 AuthName / AuthPassword,
+//    不能写成 EAP 子字典里的 Username / Password —— EAP dict 的合法键只有
+//    NumberOfAuthenticationAttempts / TTLSInnerAuthentication / OuterIdentity,
+//    其他键 Apple 一律忽略。写成 EAP.Username 时 Apple 拿不到凭据, 于是 iOS 在
+//    安装描述文件时就反过来弹「输入用户名和密码」要求用户现填。
+//    PromptForPassword=false 显式关闭该弹窗。
 const vpnPayloadFmt = `	<dict>
 		<key>PayloadType</key>
 		<string>com.apple.vpn.managed</string>
@@ -758,15 +764,14 @@ const vpnPayloadFmt = `	<dict>
 			<string>None</string>
 			<key>ExtendedAuthEnabled</key>
 			<true/>
-			<key>EAP</key>
-			<dict>
-				<key>AuthenticationMethod</key>
-				<string>MSCHAPv2</string>
-				<key>Username</key>
-				<string>wlocop</string>
-				<key>Password</key>
-				<string>wlocop</string>
-			</dict>
+			<key>AuthName</key>
+			<string>wlocop</string>
+			<key>AuthPassword</key>
+			<string>wlocop</string>
+			<key>PromptForPassword</key>
+			<false/>
+			<key>DeadPeerDetectionRate</key>
+			<string>Medium</string>
 			<key>OnDemandEnabled</key>
 			<integer>1</integer>
 			<key>OnDemandRules</key>

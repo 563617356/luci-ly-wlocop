@@ -289,6 +289,34 @@ python3 -c "import plistlib;print(plistlib.load(open('/www/wlocop-ca.mobileconfi
 # 必须含 'ExtendedAuthEnabled': True；绝不能出现 'SharedSecret'
 ```
 
+## 附 C、排查：iOS 弹「输入用户名和密码」
+
+**症状**：安装描述文件时（或连接 VPN 前）iPhone 弹出「用户名 / 密码」输入框。
+
+**根因不是密码配错，是键名不合规。** IKEv2 的 EAP 账号密码必须写在 **`IKEv2` 字典下的
+`AuthName` / `AuthPassword`**：
+
+```xml
+<key>IKEv2</key>
+<dict>
+    <key>AuthenticationMethod</key><string>None</string>
+    <key>ExtendedAuthEnabled</key><true/>
+    <key>AuthName</key><string>wlocop</string>        <!-- 必须是这两个键名 -->
+    <key>AuthPassword</key><string>wlocop</string>
+    <key>PromptForPassword</key><false/>              <!-- 显式关闭弹窗 -->
+</dict>
+```
+
+写成 `EAP` 子字典里的 `Username` / `Password` 是无效的 —— `EAP` dict 的合法键只有
+`NumberOfAuthenticationAttempts` / `TTLSInnerAuthentication` / `OuterIdentity`，其余 Apple
+一律忽略。拿不到凭据时 iOS 就反过来向用户索要。
+
+`AuthName`/`AuthPassword` 需与 `/etc/swanctl/swanctl.conf` 的 `secrets { eap-wlocop { id secret } }`
+一致（默认同为 `wlocop` / `wlocop`）。
+
+> **别混淆**：安装最后一步要求输入的是 iPhone **锁屏密码**，属正常流程；
+> 这里说的是另外弹出的「用户名 + 密码」两个输入框。
+
 ## 七、验证是否生效
 
 路由器上查日志：

@@ -16,27 +16,27 @@ PKG_LICENSE:=MIT
 # 仍可在 make 时手动覆盖, 例如: make package/wlocop/compile GO_ARCH=arm64
 # (用 ?= + 空值兜底, 保证命令行传参优先于自动映射)
 GO_OS:=linux
-GO_ARCH?=
-GO_ARM?=7
-GO_MIPS?=softfloat
+GO_ARCH:=
+GO_ARM:=7
+GO_MIPS:=softfloat
 
 ifeq ($(ARCH),aarch64)
-  GO_ARCH?=arm64
+  GO_ARCH:=arm64
 endif
 ifeq ($(ARCH),arm)
-  GO_ARCH?=arm
-  GO_ARM?=7
+  GO_ARCH:=arm
+  GO_ARM:=7
 endif
 ifeq ($(ARCH),mips)
-  GO_ARCH?=mips
-  GO_MIPS?=softfloat
+  GO_ARCH:=mips
+  GO_MIPS:=softfloat
 endif
 ifeq ($(ARCH),mipsel)
-  GO_ARCH?=mipsle
-  GO_MIPS?=softfloat
+  GO_ARCH:=mipsle
+  GO_MIPS:=softfloat
 endif
 ifeq ($(ARCH),x86_64)
-  GO_ARCH?=amd64
+  GO_ARCH:=amd64
 endif
 # 兜底: ARCH 未识别时默认 arm/GO_ARM=7
 ifeq ($(GO_ARCH),)
@@ -63,8 +63,8 @@ define Package/wlocop/description
 endef
 
 define Build/Prepare
-	$(MKDIR) $(PKG_BUILD_DIR)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
+	mkdir -p $(PKG_BUILD_DIR)
+	cp -fpR ./src/* $(PKG_BUILD_DIR)/
 endef
 
 define Build/Compile

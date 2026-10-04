@@ -68,8 +68,12 @@ ssh root@192.168.5.2
 mkdir -p /etc/wlocop /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private
 
 # 生成 Root CA + gs-loc.apple.com 叶子证书 + 自签 mobileconfig（含 IKEv2 VPN payload）
-/usr/bin/wlocop genca -server 192.168.5.2 -outDir /etc/wlocop
+/usr/bin/wlocop genca -server 192.168.5.2 -out /etc/wlocop -www /www
 ```
+
+> **参数名注意**：是 `-out`（证书目录）和 `-www`（mobileconfig 输出目录），**不是** `-outDir`。
+> mobileconfig 默认输出到 `-www` 指定的目录（示例 `/www/wlocop-ca.mobileconfig`），
+> 这样 iPhone 可直接访问 `https://<路由器IP>/wlocop-ca.mobileconfig` 下载安装。
 
 `genca` 会产出：
 
@@ -158,11 +162,34 @@ netstat -lunp | grep charon   # 或 ss -lunp | grep -E ':500|:4500'
 `wlocop` 需常驻 `:443` 做 TLS 终结与坐标改写（随本仓库 init.d 脚本自启；手动常驻见下）：
 
 ```bash
-# 手动常驻（仅调试用）
-setsid /usr/bin/wlocop -listen :443 -certPath /etc/wlocop/gs-loc.apple.com.crt \
-       -keyPath /etc/wlocop/gs-loc.apple.com.key -caPath /etc/wlocop/ca.crt \
-       -settingsPath /etc/wlocop/settings.json -adminListen 127.0.0.1:8443 >/tmp/wlocop.log 2>&1 &
+# 手动常驻（仅调试用）—— 证书/坐标路径都有默认值，直接无参启动即可
+setsid /usr/bin/wlocop >/tmp/wlocop.log 2>&1 &
 ```
+
+默认参数（等价于上面的无参启动，按需覆盖）：
+
+| flag | 默认值 | 说明 |
+|---|---|---|
+| `-listen` | `:443` | 监听地址（被 dnsmasq 劫持指向此处） |
+| `-cert` | `/etc/wlocop/gs-loc.apple.com.crt` | 叶子证书 |
+| `-key` | `/etc/wlocop/gs-loc.apple.com.key` | 叶子证书私钥 |
+| `-settings` | `/etc/wlocop/settings.json` | 坐标持久化文件 |
+| `-upstream-dns` | `1.1.1.1:53` | 解析真实 Apple 用，绕过本机劫持 |
+
+> **参数名注意**：是 `-cert` / `-key` / `-settings`，**不是** `-certPath` / `-keyPath` / `-settingsPath`。
+
+### 设置坐标（CLI）
+
+`set` 使用 **flag 参数**，不是位置参数：
+
+```bash
+/usr/bin/wlocop set -lat 39.9087 -lon 116.3975 -acc 25   # 设置（示例：北京天安门）
+/usr/bin/wlocop get                                       # 读取当前坐标
+/usr/bin/wlocop clear                                     # 清除
+```
+
+> ⚠️ 写成 `wlocop set 39.9087 116.3975 25`（位置参数）**不会报错但会存成 0,0**，务必用 `-lat/-lon/-acc`。
+> 另：坐标要设成**异地值**才能观测到改写效果，设成真实位置看不出差异。
 
 dnsmasq 劫持（让 gs-loc.apple.com 解析到路由器本机）：
 

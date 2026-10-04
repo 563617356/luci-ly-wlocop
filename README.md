@@ -89,6 +89,39 @@ go test ./...                 # 改写逻辑 / genca 证书链 / 选点页协议
 
 ---
 
+## 真机联调记录（ImmortalWrt 25 aarch64 / IPQ60xx）
+
+实测环境：`ImmortalWrt 25.12-SNAPSHOT`，`aarch64_cortex-a53`（qualcommax/ipq60xx），LAN `192.168.5.2`。
+
+手动部署（不装 ipk，直接 scp 预编译二进制）：
+
+```sh
+scp wlocop_arm64 root@192.168.5.2:/usr/bin/wlocop
+ssh root@192.168.5.2
+chmod 0755 /usr/bin/wlocop
+wlocop genca -out /etc/wlocop -www /www        # 生成 CA/叶子证书 + /www/wlocop-ca.mobileconfig
+wlocop set --lat=39.9042 --lon=116.4074 --acc=25   # 先写坐标, 使服务启动即生效
+setsid wlocop -listen :443 -upstream-dns 1.1.1.1:53 >/tmp/wlocop.log 2>&1 </dev/null &
+# dnsmasq 劫持
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/192.168.5.2'
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/192.168.5.2'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+```
+
+联调中踩到 / 确认的点：
+
+- **交叉编译必须是 ELF**：Windows 上 `go build` 默认 `GOOS=windows` 会编出 PE（`MZ` 头），路由器报 `Exec format error`。必须用 `export GOOS=linux GOARCH=arm64`（CI 与 `Makefile` 已正确处理，Makefile 走 SDK 自带 go 默认即 linux）。
+- **`:443` 空闲**：该机 uhttpd 只监听 `:80`（未开 HTTPS），wlocop 直接监听 `:443` 无冲突。
+- **运行时坐标不热刷新**：wlocop 仅在启动时 `newStore` 读一次 `settings.json`。`wlocop set` 是外部进程写文件，**需重启服务才生效**（`pkill -f 'wlocop -listen'; setsid wlocop ...`）；选点页 `https://gs-loc.apple.com/wloc-ui/` 是运行时同进程写坐标，即时生效。
+- **openssl s_client 测试假象**：`printf ... | openssl s_client` 因 stdin 立即 EOF 会过早断连，表现为 `/clls/wloc` 报 `context canceled`、选点页看似无响应——这**不是服务故障**（proxy 已连上真实 Apple）。正确验证用 `(printf '...'; sleep 3) | openssl s_client` 或 `uclient-fetch`。坐标查询 `GET /wloc-settings/save?action=query` 返回 `{"success":true,"latitude":...,"longitude":...}` 即证明 HTTP 层与坐标持久化正常。
+- **dnsmasq 劫持生效**：`nslookup gs-loc.apple.com 127.0.0.1` → `192.168.5.2`。wlocop 上游走独立 DNS `1.1.1.1`，绕过本机劫持，不会自连。
+
+验证结果：TLS 终结正确（证书 `CN=gs-loc.apple.com`，由 `wlocop Root CA` 签发）、坐标查询 API `200`、路由器直连真实 `gs-loc.apple.com:443` TLS 可达（proxy 上游链路 OK）、DNS 劫持生效。端到端坐标改写需 iPhone 安装并信任 CA 后触发真实 WLOC 请求验证。
+
+持久化：上述为 `setsid` 手动启动，路由器重启会丢失。建议装 CI 产出的 ipk（`make` 出 `wlocop_*.ipk` + `luci-app-wlocop_*.ipk`），走 procd `init.d` 自动 genca + 劫持 + 保活。
+
+---
+
 ## 已知限制
 
 - 仅改网络定位（WiFi/基站），GPS 强信号时无效。

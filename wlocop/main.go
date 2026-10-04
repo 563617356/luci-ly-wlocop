@@ -502,6 +502,7 @@ func runGenCA() {
 	wwwDir := fs.String("www", "/www", "mobileconfig 安装档输出目录 (iOS 一键装 CA)")
 	leafCN := fs.String("cn", "gs-loc.apple.com", "叶子证书 Common Name")
 	domains := fs.String("domains", "gs-loc.apple.com,gs-loc-cn.apple.com", "叶子证书 SAN 域名 (逗号分隔)")
+	serverIP := fs.String("server", "192.168.5.2", "路由器 LAN IP, 作为 IKEv2 VPN 服务端地址 (写入 mobileconfig)")
 	caYears := fs.Int("ca-years", 10, "CA 证书有效期(年)")
 	leafYears := fs.Int("leaf-years", 5, "叶子证书有效期(年)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -573,7 +574,7 @@ func runGenCA() {
 	log.Printf("[genca] 已生成 CA/叶子证书: %s %s %s %s", caCrtPath, caKeyPath, leafCrtPath, leafKeyPath)
 
 	// --- 4) 生成 iOS 一键安装 mobileconfig (内嵌 CA) ---
-	if err := writeMobileConfig(*wwwDir, caDER); err != nil {
+	if err := writeMobileConfig(*wwwDir, caDER, *serverIP); err != nil {
 		log.Printf("[genca] 生成 mobileconfig 失败(可忽略, 手动装 CA 亦可): %v", err)
 	} else {
 		log.Printf("[genca] 已生成 iOS 安装档: %s/wlocop-ca.mobileconfig", *wwwDir)
@@ -592,10 +593,12 @@ func writePEM(path, typ string, der []byte) {
 }
 
 // writeMobileConfig 生成 Apple 配置描述文件, 内嵌 CA 证书, 供 iPhone Safari 一键安装。
-func writeMobileConfig(wwwDir string, caDER []byte) error {
+func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 	_ = os.MkdirAll(wwwDir, 0755)
 	uuid1 := randUUID()
 	uuid2 := randUUID()
+	vpnUUID := randUUID()
+	vpnPayload := fmt.Sprintf(vpnPayloadFmt, vpnUUID, serverIP, serverIP)
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -620,6 +623,7 @@ func writeMobileConfig(wwwDir string, caDER []byte) error {
 			<key>PayloadVersion</key>
 			<integer>1</integer>
 		</dict>
+		%s
 	</array>
 	<key>PayloadDisplayName</key>
 	<string>wlocop Root CA</string>
@@ -635,10 +639,70 @@ func writeMobileConfig(wwwDir string, caDER []byte) error {
 	<integer>1</integer>
 </dict>
 </plist>
-`, b64(caDER), uuid1, uuid2)
+`, b64(caDER), uuid1, uuid2, vpnPayload)
 	out := wwwDir + "/wlocop-ca.mobileconfig"
 	return os.WriteFile(out, []byte(plist), 0644)
 }
+
+// vpnPayloadFmt: iOS IKEv2 VPN payload (原生 VPN, 无需 App)。
+// 插入 mobileconfig 的 PayloadContent 数组, 与 CA payload 并列。
+// 占位符顺序: %s=PayloadUUID, %s=RemoteAddress(路由器 LAN IP), %s=RemoteIdentifier(同)。
+// 仅当 DNS 匹配 gs-loc.apple.com/gs-loc-cn.apple.com 时按需连接(OnDemand), 其他流量不走 VPN。
+const vpnPayloadFmt = `	<dict>
+		<key>PayloadType</key>
+		<string>com.apple.vpn.managed</string>
+		<key>PayloadIdentifier</key>
+		<string>com.wlocop.vpn</string>
+		<key>PayloadUUID</key>
+		<string>%s</string>
+		<key>PayloadDisplayName</key>
+		<string>wlocop VPN</string>
+		<key>PayloadVersion</key>
+		<integer>1</integer>
+		<key>UserDefinedName</key>
+		<string>wlocop VPN</string>
+		<key>VPNType</key>
+		<string>IKEv2</string>
+		<key>IKEv2</key>
+		<dict>
+			<key>RemoteAddress</key>
+			<string>%s</string>
+			<key>RemoteIdentifier</key>
+			<string>%s</string>
+			<key>LocalIdentifier</key>
+			<string>wlocop</string>
+			<key>AuthenticationMethod</key>
+			<string>None</string>
+			<key>EAP</key>
+			<dict>
+				<key>AuthenticationMethod</key>
+				<string>MSCHAPv2</string>
+				<key>Username</key>
+				<string>wlocop</string>
+				<key>Password</key>
+				<string>wlocop</string>
+			</dict>
+			<key>OnDemandEnabled</key>
+			<integer>1</integer>
+			<key>OnDemandRules</key>
+			<array>
+				<dict>
+					<key>Action</key>
+					<string>Connect</string>
+					<key>DNSDomainMatch</key>
+					<array>
+						<string>gs-loc.apple.com</string>
+						<string>gs-loc-cn.apple.com</string>
+					</array>
+				</dict>
+				<dict>
+					<key>Action</key>
+					<string>Disconnect</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+`
 
 func b64(b []byte) string {
 	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

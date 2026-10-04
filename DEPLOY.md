@@ -25,18 +25,35 @@
 在 `make menuconfig` → `Network → VPN → strongswan` 勾选，或直接在你的 `.config` 追加：
 
 ```
-CONFIG_PACKAGE_strongswan=y
-CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
-CONFIG_PACKAGE_strongswan-mod-vici=y
+# IKEv2 守护进程本体 + 配置工具（这两个是独立包，必须显式勾！）
+CONFIG_PACKAGE_strongswan-charon=y
+CONFIG_PACKAGE_strongswan-swanctl=y
+# 元包：拉起 libstrongswan 与常用 plugin 集合
+CONFIG_PACKAGE_strongswan-default=y
+# 我们 swanctl.conf 里用 aes256gcm16 提案，default 不含 gcm，必须显式加
+CONFIG_PACKAGE_strongswan-mod-gcm=y
+# EAP-MSCHAPv2 服务端所需
 CONFIG_PACKAGE_strongswan-mod-eap-mschapv2=y
 CONFIG_PACKAGE_strongswan-mod-eap-identity=y
 CONFIG_PACKAGE_strongswan-mod-resolve=y
 CONFIG_PACKAGE_strongswan-mod-openssl=y
+CONFIG_PACKAGE_strongswan-mod-kernel-netlink=y
+CONFIG_PACKAGE_strongswan-mod-vici=y
 ```
 
 （已写入 `openwrt-ci-roccs` 仓库的 `configs/JDCloud.config`，可直接复用。）
 
-> 注意：procd 固件选 `strongswan-mod-charon`（已含于 `strongswan` 元包），**不要**选 `strongswan-mod-charon-systemd`。
+> ⚠️ **血泪坑（实测）**：OpenWrt 里 `CONFIG_PACKAGE_strongswan=y` **只是 libstrongswan 库**。只勾它的话固件会刷出一个"看起来装了 strongswan、也有 mod"，但 `swanctl: not found`、没有任何 IKE daemon 的残废状态——`apk info | grep strongswan` 能列出一堆包，全盘 `find` 却找不到 charon。**必须同时勾 `strongswan-charon`（守护进程）+ `strongswan-swanctl`（工具）**，二者量都不在元包里。
+>
+> 另外注意：procd 固件用 `strongswan-mod-charon`，**不要**选 `strongswan-mod-charon-systemd`。
+
+刷机后自检：
+
+```bash
+which swanctl charon            # 应返回 /usr/sbin/swanctl 与 IKE daemon 路径
+ps | grep charon                # 应看到 /usr/lib/ipsec/charon
+netstat -lnup | grep -E ':(500|4500) '   # charon 应监听 UDP 500/4500
+```
 
 ---
 
@@ -80,19 +97,27 @@ mkdir -p /etc/wlocop /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private
 ```
 /etc/wlocop/ca.crt            # wlocop Root CA（MITM 用）
 /etc/wlocop/ca.key
-/etc/wlocop/gs-loc.apple.com.crt   # 叶子证书（SAN 含 gs-loc / gs-loc-cn）
+/etc/wlocop/gs-loc.apple.com.crt   # 叶子证书
+                             #   SAN = gs-loc.apple.com, gs-loc-cn.apple.com, IP:192.168.5.2
 /etc/wlocop/gs-loc.apple.com.key
-/etc/wlocop/wlocop.mobileconfig     # 含 CA + IKEv2 VPN 两段
+/www/wlocop-ca.mobileconfig        # 含 CA + IKEv2 VPN 两段（注意落在 -www 指定的目录）
 ```
 
-把证书复制到 strongswan 目录：
+> **证书 SAN 为什么必须带 IP**：mobileconfig 里 VPN 的 `RemoteAddress` 写的是 LAN IP，iOS 会校验证书 SAN 是否与该地址匹配。
+> 叶子证书若只有 DNS SAN，iPhone 连 IKEv2 时会报「服务器证书不受信任」而握手失败。
+> `genca -server <IP>` 会自动把该 IP 加进叶子证书的 IP SAN——**务必带 `-server` 参数**。
+
+把证书复制到 strongswan 目录（**文件名必须与 `swanctl.conf` 里 `certs =` 引用的保持一致**）：
 
 ```bash
-cp /etc/wlocop/ca.crt            /etc/swanctl/x509ca/wlocop-root-ca.crt
-cp /etc/wlocop/gs-loc.apple.com.crt /etc/swanctl/x509/wlocop-server.crt
-cp /etc/wlocop/gs-loc.apple.com.key /etc/swanctl/private/wlocop-server.key
-chmod 600 /etc/swanctl/private/wlocop-server.key
+cp /etc/wlocop/ca.crt                 /etc/swanctl/x509ca/ca.crt
+cp /etc/wlocop/gs-loc.apple.com.crt   /etc/swanctl/x509/gs-loc.apple.com.crt
+cp /etc/wlocop/gs-loc.apple.com.key   /etc/swanctl/private/gs-loc.apple.com.key
+chmod 600 /etc/swanctl/private/gs-loc.apple.com.key
 ```
+
+> 若不小心改成别的名字（如 `wlocop-server.crt`），必须同步改 `swanctl.conf` 里的
+> `local { certs = ... }`，否则 `swanctl --load-all` 会报找不到证书。
 
 ---
 
@@ -213,6 +238,20 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 5. **触发网络定位**：到室内 / GPS 弱处打开「地图」App，等待其发起 WLOC 请求。
 
 > 选点页（`/wloc-ui/`）里设置的坐标需是**异地值**才能看出改写效果，设成真实位置则无观感差异。
+
+---
+
+## 六之二、iOS 侧 payload 的三个关键参数
+
+`wlocop genca` 生成的 mobileconfig 里，VPN payload 有三处**容易踩坑**的设计：
+
+| 参数 | 作用 | 缺失后果 |
+|---|---|---|
+| 叶子证书含 **IP SAN**（`-server` 自动生成） | iOS 校验 Server 证书与 `RemoteAddress` 是否匹配 | 连 VPN 时报「证书不受信任」，握手直接失败 |
+| **PayloadCertificateUUID** | 把 CA payload 的 UUID 关联到 VPN payload，明确告诉 iOS 用这份 CA 验证服务器 | 服务器证书信任判定不可控，可能弹窗或拒绝 |
+| OnDemand 兜底规则用 **Ignore**（不是 Disconnect） | 不匹配 gs-loc 时**保持当前连接状态** | 用 `Disconnect` 兜底的话，用户手动连上 VPN 后会被系统自动断开，测试时以为"连不上" |
+
+另外 `IncludeAllNetworks = false` 保证只有本机流量进隧道，其余仍走 OpenClash，不劫持全屋流量。
 
 ---
 

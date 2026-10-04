@@ -546,6 +546,10 @@ func runGenCA() {
 	if err != nil {
 		log.Fatalf("生成叶子私钥失败: %v", err)
 	}
+	leafIPs := []net.IP{}
+	if ip := net.ParseIP(*serverIP); ip != nil {
+		leafIPs = append(leafIPs, ip)
+	}
 	leafTmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(2),
 		Subject:      pkix.Name{CommonName: *leafCN, Organization: []string{"wlocop"}},
@@ -554,6 +558,10 @@ func runGenCA() {
 		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		DNSNames:     sans,
+		// iOS IKEv2 会校验证书 SAN 是否与 VPN RemoteAddress 匹配;
+		// mobileconfig 里 RemoteAddress 写的是 LAN IP, 故必须带上对应 IP SAN,
+		// 否则 iPhone 连接时报服务器证书不可信。
+		IPAddresses: leafIPs,
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
 	if err != nil {
@@ -598,7 +606,9 @@ func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 	uuid1 := randUUID()
 	uuid2 := randUUID()
 	vpnUUID := randUUID()
-	vpnPayload := fmt.Sprintf(vpnPayloadFmt, vpnUUID, serverIP, serverIP)
+	// 把 CA payload 的 UUID 关联到 VPN payload: iOS 用这份 CA 验证 IKEv2 服务器证书,
+	// 避免连接时弹「服务器证书不受信任」。
+	vpnPayload := fmt.Sprintf(vpnPayloadFmt, vpnUUID, uuid1, serverIP, serverIP)
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -646,14 +656,19 @@ func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 
 // vpnPayloadFmt: iOS IKEv2 VPN payload (原生 VPN, 无需 App)。
 // 插入 mobileconfig 的 PayloadContent 数组, 与 CA payload 并列。
-// 占位符顺序: %s=PayloadUUID, %s=RemoteAddress(路由器 LAN IP), %s=RemoteIdentifier(同)。
+// 占位符顺序: %s=PayloadUUID, %s=CA payload UUID(用于验证服务器证书),
+//             %s=RemoteAddress(路由器 LAN IP), %s=RemoteIdentifier(同)。
 // 仅当 DNS 匹配 gs-loc.apple.com/gs-loc-cn.apple.com 时按需连接(OnDemand), 其他流量不走 VPN。
+// 兜底规则用 Ignore 而非 Disconnect: 后者会在用户手动连上 VPN 后又被自动断开,
+// Ignore 表示"不匹配时不改变当前连接状态", 便于手动保持常连。
 const vpnPayloadFmt = `	<dict>
 		<key>PayloadType</key>
 		<string>com.apple.vpn.managed</string>
 		<key>PayloadIdentifier</key>
 		<string>com.wlocop.vpn</string>
 		<key>PayloadUUID</key>
+		<string>%s</string>
+		<key>PayloadCertificateUUID</key>
 		<string>%s</string>
 		<key>PayloadDisplayName</key>
 		<string>wlocop VPN</string>
@@ -663,6 +678,8 @@ const vpnPayloadFmt = `	<dict>
 		<string>wlocop VPN</string>
 		<key>VPNType</key>
 		<string>IKEv2</string>
+		<key>IncludeAllNetworks</key>
+		<false/>
 		<key>IKEv2</key>
 		<dict>
 			<key>RemoteAddress</key>
@@ -697,7 +714,7 @@ const vpnPayloadFmt = `	<dict>
 				</dict>
 				<dict>
 					<key>Action</key>
-					<string>Disconnect</string>
+					<string>Ignore</string>
 				</dict>
 			</array>
 		</dict>

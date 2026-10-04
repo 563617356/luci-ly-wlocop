@@ -77,6 +77,8 @@ endef
 define Package/wlocop/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wlocop $(1)/usr/bin/wlocop
+	# 重新生成描述文件 / 重新签发 CA 的辅助脚本 (LuCI 界面通过 rpcd file.exec 调用)
+	$(INSTALL_BIN) ./files/usr/bin/wlocop-reissue $(1)/usr/bin/wlocop-reissue
 
 	$(INSTALL_DIR) $(1)/etc/wlocop
 	$(INSTALL_DIR) $(1)/etc/config
@@ -87,6 +89,11 @@ define Package/wlocop/install
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/40_wlocop $(1)/etc/uci-defaults/40_wlocop
+
+	# strongSwan IKEv2 服务端配置: iPhone 必须连上原生 VPN, locationd 才会信任
+	# 自签 CA (详见 DEPLOY.md §九)。此前遗漏导致打包固件完全没有这份配置。
+	$(INSTALL_DIR) $(1)/etc/swanctl
+	$(INSTALL_CONF) ./files/etc/swanctl/swanctl.conf $(1)/etc/swanctl/swanctl.conf
 endef
 
 $(eval $(call BuildPackage,wlocop))

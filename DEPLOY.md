@@ -260,6 +260,35 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 
 ---
 
+## 附 A、重新生成描述文件 / 重新签发 CA
+
+改了 LAN IP 或 profile 内容时**不要**顺手重签发 CA —— 那会让 iPhone 上已信任的旧根证书失效，
+并且必须重新导入 strongSwan 服务端证书再 `swanctl --load-all`，否则 IKEv2 握手直接失败。
+
+```bash
+# 仅重生成 mobileconfig，复用现有证书（幂等、安全，日常用这个）
+/usr/bin/wlocop-reissue profile
+
+# 强制重新签发 CA（副作用：iPhone 必须重装描述文件并再次开启完全信任）
+/usr/bin/wlocop-reissue ca
+```
+
+`wlocop-reissue` 会按 `wlocop.@wlocop[0].vpn_server` 取 VPN 服务端地址，未配置则回落到
+`network.lan.ipaddr`。LuCI 界面上的「重新生成描述文件」「重新签发 CA」按钮调用的就是它。
+
+> `wlocop genca -reuse` 是底层开关：只按当前模板重生成 mobileconfig，不触碰任何证书。
+
+## 附 B、排查：iOS 弹「输入共享密钥」
+
+IKEv2 payload 缺少 `ExtendedAuthEnabled` 时，iOS **不会**套用内嵌的 EAP 账号密码，
+而是在安装/连接阶段索要预共享密钥 —— 表现为"密码明明配好了还是要我输共享密钥"。
+注意这与缺少 CA 是完全不同的症状。
+
+```python
+python3 -c "import plistlib;print(plistlib.load(open('/www/wlocop-ca.mobileconfig','rb'))['PayloadContent'][1]['IKEv2'])"
+# 必须含 'ExtendedAuthEnabled': True；绝不能出现 'SharedSecret'
+```
+
 ## 七、验证是否生效
 
 路由器上查日志：

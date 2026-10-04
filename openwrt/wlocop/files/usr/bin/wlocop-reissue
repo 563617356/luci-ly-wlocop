@@ -1,0 +1,61 @@
+#!/bin/sh
+# wlocop-reissue — 重新生成 iOS 描述文件 / 重新签发 CA
+#
+#   wlocop-reissue profile   仅按当前模板重新生成 mobileconfig。复用已有证书,
+#                            幂等且安全: 不影响 iPhone 上已信任的根证书, 不需要
+#                            重新导入 strongSwan 服务端证书。改 IP/改 profile 内容时用这个。
+#   wlocop-reissue ca        重新签发 CA 与服务端证书, 并同步到 strongSwan。
+#                            副作用: iPhone 上旧的 wlocop Root CA 失效, 必须重新
+#                            下载安装描述文件并再次开启完全信任。
+#
+# LuCI 界面通过 rpcd file.exec 调用本脚本。
+
+set -e
+
+MODE="${1:-profile}"
+
+# VPN 服务端地址: 优先 UCI, 否则取 LAN IP
+VPN_SERVER="$(uci -q get wlocop.@wlocop[0].vpn_server || true)"
+if [ -z "$VPN_SERVER" ]; then
+	VPN_SERVER="$(uci -q get network.lan.ipaddr | cut -d/ -f1 || true)"
+fi
+[ -n "$VPN_SERVER" ] || VPN_SERVER="192.168.5.2"
+
+CERT_DIR=/etc/wlocop
+X509CA=/etc/swanctl/x509ca
+X509=/etc/swanctl/x509
+PRIV=/etc/swanctl/private
+
+case "$MODE" in
+profile)
+	/usr/bin/wlocop genca -reuse -out "$CERT_DIR" -www /www -server "$VPN_SERVER"
+	echo "OK: 已重新生成描述文件 (复用现有证书), server=$VPN_SERVER"
+	;;
+
+ca)
+	/usr/bin/wlocop genca -out "$CERT_DIR" -www /www -server "$VPN_SERVER"
+
+	# 同步到 strongSwan: 换 CA 后服务端证书也变了, 不 reload 会导致 IKEv2 握手失败
+	if [ -d /etc/swanctl ]; then
+		mkdir -p "$X509CA" "$X509" "$PRIV"
+		cp -f "$CERT_DIR/ca.crt"                   "$X509CA/ca.crt"
+		cp -f "$CERT_DIR/gs-loc.apple.com.crt"     "$X509/gs-loc.apple.com.crt"
+		cp -f "$CERT_DIR/gs-loc.apple.com.key"     "$PRIV/gs-loc.apple.com.key"
+		chmod 600 "$PRIV/gs-loc.apple.com.key"
+		if [ -x /usr/sbin/swanctl ]; then
+			/usr/sbin/swanctl --load-all
+		fi
+	fi
+
+	# wlocop 自身托管的 TLS 也用同一份叶子证书
+	if [ -x /etc/init.d/wlocop ]; then
+		/etc/init.d/wlocop restart
+	fi
+	echo "OK: 已重新签发 CA 并同步 strongSwan, server=$VPN_SERVER (iPhone 需重装描述文件)"
+	;;
+
+*)
+	echo "用法: wlocop-reissue [profile|ca]" >&2
+	exit 1
+	;;
+esac

@@ -503,6 +503,7 @@ func runGenCA() {
 	leafCN := fs.String("cn", "gs-loc.apple.com", "叶子证书 Common Name")
 	domains := fs.String("domains", "gs-loc.apple.com,gs-loc-cn.apple.com", "叶子证书 SAN 域名 (逗号分隔)")
 	serverIP := fs.String("server", "192.168.5.2", "路由器 LAN IP, 作为 IKEv2 VPN 服务端地址 (写入 mobileconfig)")
+	reuse := fs.Bool("reuse", false, "复用磁盘上已有的 CA/叶子证书, 仅重新生成 mobileconfig (幂等重装 Profile, 不推翻已信任的 CA)")
 	caYears := fs.Int("ca-years", 10, "CA 证书有效期(年)")
 	leafYears := fs.Int("leaf-years", 5, "叶子证书有效期(年)")
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -517,69 +518,96 @@ func runGenCA() {
 		sans[i] = strings.TrimSpace(sans[i])
 	}
 
-	// --- 1) 生成 CA ---
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		log.Fatalf("生成 CA 私钥失败: %v", err)
-	}
-	caTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "wlocop Root CA", Organization: []string{"wlocop"}},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().AddDate(*caYears, 0, 0),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		MaxPathLenZero:        false,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	if err != nil {
-		log.Fatalf("签发 CA 失败: %v", err)
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		log.Fatalf("解析 CA 失败: %v", err)
-	}
-
-	// --- 2) 生成叶子证书 (CA 签发, 含 SAN) ---
-	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		log.Fatalf("生成叶子私钥失败: %v", err)
-	}
-	leafIPs := []net.IP{}
-	if ip := net.ParseIP(*serverIP); ip != nil {
-		leafIPs = append(leafIPs, ip)
-	}
-	leafTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: *leafCN, Organization: []string{"wlocop"}},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(*leafYears, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     sans,
-		// iOS IKEv2 会校验证书 SAN 是否与 VPN RemoteAddress 匹配;
-		// mobileconfig 里 RemoteAddress 写的是 LAN IP, 故必须带上对应 IP SAN,
-		// 否则 iPhone 连接时报服务器证书不可信。
-		IPAddresses: leafIPs,
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		log.Fatalf("签发叶子证书失败: %v", err)
-	}
-
-	// --- 3) 写盘 ---
 	caCrtPath := *outDir + "/ca.crt"
 	caKeyPath := *outDir + "/ca.key"
 	leafCrtPath := *outDir + "/gs-loc.apple.com.crt"
 	leafKeyPath := *outDir + "/gs-loc.apple.com.key"
-	writePEM(caCrtPath, "CERTIFICATE", caDER)
-	writePEM(caKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(caKey))
-	writePEM(leafCrtPath, "CERTIFICATE", leafDER)
-	writePEM(leafKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(leafKey))
-	_ = os.Chmod(caKeyPath, 0600)
-	_ = os.Chmod(leafKeyPath, 0600)
-	log.Printf("[genca] 已生成 CA/叶子证书: %s %s %s %s", caCrtPath, caKeyPath, leafCrtPath, leafKeyPath)
+
+	var (
+		caDER, leafDER []byte
+		caKey, leafKey *rsa.PrivateKey
+		caCert         *x509.Certificate
+		err            error
+	)
+
+	// -reuse: 只重新按当前模板生成 mobileconfig, 证书沿用磁盘上已有的。
+	// 换 CA 会让 iPhone 上已信任的旧根证书失效, 且必须重新导入 strongswan 服务端
+	// 证书并 swanctl --load-all; 改 profile 内容这种场景应当幂等复用。
+	reused := false
+	if *reuse {
+		cD, cC, cK, e1 := loadExistingCertKey(caCrtPath, caKeyPath)
+		lD, _, lK, e2 := loadExistingCertKey(leafCrtPath, leafKeyPath)
+		if e1 == nil && e2 == nil {
+			caDER, caCert, caKey = cD, cC, cK
+			leafDER, leafKey = lD, lK
+			reused = true
+			log.Printf("[genca] 复用已有 CA/叶子证书, 不重新签发")
+		} else {
+			log.Printf("[genca] 已有证书不可用将重新签发 (ca=%v leaf=%v)", e1, e2)
+		}
+	}
+
+	if !reused {
+		// --- 1) 生成 CA ---
+		caKey, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			log.Fatalf("生成 CA 私钥失败: %v", err)
+		}
+		caTmpl := &x509.Certificate{
+			SerialNumber:          big.NewInt(1),
+			Subject:               pkix.Name{CommonName: "wlocop Root CA", Organization: []string{"wlocop"}},
+			NotBefore:             time.Now().Add(-time.Hour),
+			NotAfter:              time.Now().AddDate(*caYears, 0, 0),
+			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+			BasicConstraintsValid: true,
+			IsCA:                  true,
+			MaxPathLenZero:        false,
+		}
+		caDER, err = x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+		if err != nil {
+			log.Fatalf("签发 CA 失败: %v", err)
+		}
+		caCert, err = x509.ParseCertificate(caDER)
+		if err != nil {
+			log.Fatalf("解析 CA 失败: %v", err)
+		}
+
+		// --- 2) 生成叶子证书 (CA 签发, 含 SAN) ---
+		leafKey, err = rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			log.Fatalf("生成叶子私钥失败: %v", err)
+		}
+		leafIPs := []net.IP{}
+		if ip := net.ParseIP(*serverIP); ip != nil {
+			leafIPs = append(leafIPs, ip)
+		}
+		leafTmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2),
+			Subject:      pkix.Name{CommonName: *leafCN, Organization: []string{"wlocop"}},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().AddDate(*leafYears, 0, 0),
+			KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			DNSNames:     sans,
+			// iOS IKEv2 会校验证书 SAN 是否与 VPN RemoteAddress 匹配;
+			// mobileconfig 里 RemoteAddress 写的是 LAN IP, 故必须带上对应 IP SAN,
+			// 否则 iPhone 连接时报服务器证书不可信。
+			IPAddresses: leafIPs,
+		}
+		leafDER, err = x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
+		if err != nil {
+			log.Fatalf("签发叶子证书失败: %v", err)
+		}
+
+		// --- 3) 写盘 ---
+		writePEM(caCrtPath, "CERTIFICATE", caDER)
+		writePEM(caKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(caKey))
+		writePEM(leafCrtPath, "CERTIFICATE", leafDER)
+		writePEM(leafKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(leafKey))
+		_ = os.Chmod(caKeyPath, 0600)
+		_ = os.Chmod(leafKeyPath, 0600)
+		log.Printf("[genca] 已签发新的 CA/叶子证书: %s %s %s %s", caCrtPath, caKeyPath, leafCrtPath, leafKeyPath)
+	}
 
 	// --- 4) 生成 iOS 一键安装 mobileconfig (内嵌 CA) ---
 	if err := writeMobileConfig(*wwwDir, caDER, *serverIP); err != nil {
@@ -587,6 +615,36 @@ func runGenCA() {
 	} else {
 		log.Printf("[genca] 已生成 iOS 安装档: %s/wlocop-ca.mobileconfig", *wwwDir)
 	}
+}
+
+// loadExistingCertKey 读回已有的 PEM 证书与 PKCS1 私钥, 供 genca -reuse 幂等复用。
+// 任一步失败都返回 error, 调用方据此回退到重新签发。
+func loadExistingCertKey(crtPath, keyPath string) ([]byte, *x509.Certificate, *rsa.PrivateKey, error) {
+	crtPEM, err := os.ReadFile(crtPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	crtBlk, _ := pem.Decode(crtPEM)
+	if crtBlk == nil {
+		return nil, nil, nil, fmt.Errorf("%s 不是合法 PEM", crtPath)
+	}
+	cert, err := x509.ParseCertificate(crtBlk.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyBlk, _ := pem.Decode(keyPEM)
+	if keyBlk == nil {
+		return nil, nil, nil, fmt.Errorf("%s 不是合法 PEM", keyPath)
+	}
+	key, err := x509.ParsePKCS1PrivateKey(keyBlk.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return crtBlk.Bytes, cert, key, nil
 }
 
 func writePEM(path, typ string, der []byte) {
@@ -667,6 +725,8 @@ func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 // 仅当 DNS 匹配 gs-loc.apple.com/gs-loc-cn.apple.com 时按需连接(OnDemand), 其他流量不走 VPN。
 // 兜底规则用 Ignore 而非 Disconnect: 后者会在用户手动连上 VPN 后又被自动断开,
 // Ignore 表示"不匹配时不改变当前连接状态", 便于手动保持常连。
+// ExtendedAuthEnabled=true 是 EAP 认证的必需开关: 缺失时 iOS 不套用 EAP 字典里的
+// 账号密码, 而在安装/连接阶段弹出"输入共享密钥"输入框, 表现为 VPN 连不上。
 const vpnPayloadFmt = `	<dict>
 		<key>PayloadType</key>
 		<string>com.apple.vpn.managed</string>
@@ -696,6 +756,8 @@ const vpnPayloadFmt = `	<dict>
 			<string>wlocop</string>
 			<key>AuthenticationMethod</key>
 			<string>None</string>
+			<key>ExtendedAuthEnabled</key>
+			<true/>
 			<key>EAP</key>
 			<dict>
 				<key>AuthenticationMethod</key>

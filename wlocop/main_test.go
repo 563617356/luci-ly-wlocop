@@ -182,6 +182,63 @@ func TestGenCA(t *testing.T) {
 		t.Fatalf("<dict> 与 </dict> 数量不匹配: %d vs %d",
 			strings.Count(s, "<dict>"), strings.Count(s, "</dict>"))
 	}
+
+	// 6) IKEv2 认证方式必须完整。
+	//    历史 bug: 缺少 ExtendedAuthEnabled=true 时, iOS 不套用 EAP 字典里内嵌的
+	//    账号密码, 而在安装/连接时弹出「输入共享密钥」输入框 —— 用户会觉得密码没配好。
+	if !strings.Contains(s, "<key>ExtendedAuthEnabled</key>") {
+		t.Fatal("IKEv2 payload 缺少 ExtendedAuthEnabled: iOS 将弹出「输入共享密钥」而非使用 EAP 账号密码")
+	}
+	if !strings.Contains(s, "<true/>") {
+		t.Fatal("ExtendedAuthEnabled 未置为 true")
+	}
+	if strings.Contains(s, "<key>SharedSecret</key>") {
+		t.Fatal("不应存在 SharedSecret: 这会强制 iOS 索要预共享密钥, 与 EAP-MSCHAPv2 冲突")
+	}
+	if !strings.Contains(s, "<key>EAP</key>") || !strings.Contains(s, "MSCHAPv2") {
+		t.Fatal("缺少 EAP-MSCHAPv2 配置")
+	}
+}
+
+// TestGenCAReuse 验证 -reuse 幂等性: 重新生成 mobileconfig 时不得推翻已有 CA/叶子证书。
+// CA 一旦更换, iPhone 上已信任的旧根证书失效、strongswan 服务端证书也要重新导入,
+// 因此「只是 profile 内容改了」的场景必须复用。
+func TestGenCAReuse(t *testing.T) {
+	dir := t.TempDir()
+	run := func(extra ...string) {
+		os.Args = append([]string{"wlocop", "-out", dir, "-www", dir,
+			"-domains", "gs-loc.apple.com,gs-loc-cn.apple.com"}, extra...)
+		runGenCA()
+	}
+	run()
+	ca1, err := os.ReadFile(dir + "/ca.crt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf1, err := os.ReadFile(dir + "/gs-loc.apple.com.crt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	run("-reuse")
+	ca2, _ := os.ReadFile(dir + "/ca.crt")
+	leaf2, _ := os.ReadFile(dir + "/gs-loc.apple.com.crt")
+
+	if string(ca1) != string(ca2) {
+		t.Fatal("-reuse 未复用 CA: 证书被重新签发了")
+	}
+	if string(leaf1) != string(leaf2) {
+		t.Fatal("-reuse 未复用叶子证书")
+	}
+
+	// 复用后 mobileconfig 必须是按新模板重新生成的
+	mc, err := os.ReadFile(dir + "/wlocop-ca.mobileconfig")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mc), "<key>ExtendedAuthEnabled</key>") {
+		t.Fatal("-reuse 生成的 mobileconfig 缺少 ExtendedAuthEnabled")
+	}
 }
 
 // TestSelectPageProtocol 验证选点页协议: save/query/clear + /wloc-ui 同源托管

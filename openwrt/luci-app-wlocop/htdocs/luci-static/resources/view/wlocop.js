@@ -5,7 +5,9 @@
 'require fs';
 'require dom';
 
-// wlocop 坐标状态 (单一真相源 = /etc/wlocop/settings.json), 通过本地 CLI 读写, 不依赖 admin HTTP API。
+// 虚拟坐标的唯一真相源是 /etc/wlocop/settings.json, 通过本地 CLI 读写
+// (不依赖 admin HTTP API), 服务配置走 UCI。
+
 function parseCoord(raw) {
 	try {
 		var o = JSON.parse(raw);
@@ -14,103 +16,252 @@ function parseCoord(raw) {
 	return { latitude: 0, longitude: 0, accuracy: 25, enabled: false };
 }
 
+// fs.exec 的返回值在不同 LuCI 版本里可能是字符串或 {code,stdout},
+// 统一成文本。
+function text(out) {
+	if (out == null) return '';
+	if (typeof out === 'string') return out;
+	if (typeof out === 'object') {
+		if (out.stdout != null) return String(out.stdout);
+		if (out.result != null) return String(out.result);
+	}
+	return String(out);
+}
+
+function outLines(out) {
+	return text(out).replace(/\r/g, '').split('\n').filter(function (l) {
+		return l.trim().length > 0;
+	});
+}
+
+function runCmd(cmd, args) {
+	return fs.exec(cmd, args).catch(function (e) {
+		return { __err: String(e && e.message ? e.message : e) };
+	});
+}
+
+function label(ok, okText, badText) {
+	return E('span', { 'class': 'label ' + (ok ? 'success' : 'danger') },
+		[ ok ? _(okText) : _(badText) ]);
+}
+
+function kvRow(labelText, node) {
+	return E('div', { 'class': 'cbi-value' }, [
+		E('label', { 'class': 'cbi-value-title' }, [ labelText ]),
+		E('div', { 'class': 'cbi-value-field' }, [ node ])
+	]);
+}
+
+function panel(title, children, description) {
+	var body = [ E('h2', {}, [ title ]) ];
+	if (description) body.push(E('em', {}, [ description ]));
+	body.push(E('div', { 'class': 'cbi-section' }, children));
+	return E('div', { 'class': 'cbi-map' }, body);
+}
+
 return view.extend({
-	handleSaveApply: null,
-	handleSave: null,
-	handleReset: null,
+	// 注意: 不要把 handleSave / handleSaveApply / handleReset 置 null ——
+	// 那样会让 UCI 表单的「保存 / 保存并应用」按钮失去默认行为。
+	// 服务参数变更需要重启才生效, 由下面的「重启 wlocop」按钮显式触发。
 
 	load: function () {
-		// UCI 服务配置 + wlocop get 当前坐标
 		return Promise.all([
 			uci.load('wlocop'),
-			fs.exec('/usr/bin/wlocop', ['get']).then(function (out) {
-				return out || '{}';
-			}).catch(function () {
-				return '{}';
-			})
+			runCmd('/usr/bin/wlocop', ['get']),
+			runCmd('/usr/bin/pgrep', ['-f', '/usr/bin/wlocop']),
+			runCmd('/usr/bin/pgrep', ['charon']),
+			runCmd('/sbin/logread', ['-e', 'wlocop']),
+			fs.stat('/etc/wlocop/ca.crt').catch(function () { return null; })
 		]);
 	},
 
 	render: function (data) {
-		var coord = parseCoord(data[1]);
+		var coord = parseCoord(text(data[1]));
+		var self = this;
 
+		// ---------- 1) 服务配置 (UCI) ----------
 		var m = new form.Map('wlocop', _('WLOC 虚拟定位'));
 
-		// ---- 服务配置 (UCI) ----
-		var svc = m.section(form.TypedSection, 'wlocop', _('服务配置'));
+		var svc = m.section(form.TypedSection, 'wlocop', _('服务配置'),
+			_('修改监听地址 / 上游 DNS 后需点击下方「重启 wlocop」才生效'));
 		svc.anonymous = true;
-		svc.option(form.Flag, 'enabled', _('启用服务'),
-			_('关闭后不拦截/改写 WLOC 响应'));
+		svc.option(form.Flag, 'enabled', _('启用服务'), _('关闭后不拦截/改写 WLOC 响应'));
 		svc.option(form.Value, 'listen', _('监听地址'),
-			_('手机连接的地址 (通常被 dnsmasq 劫持到此处, 例如 :443)'));
+			_('手机连接的地址 (dnsmasq 已把 gs-loc 劫持到此, 通常是 :443)'));
 		svc.option(form.Value, 'upstream_dns', _('上游 DNS'),
 			_('解析真实 Apple 用的 DNS, 必须绕过本机劫持 (例如 1.1.1.1:53)'));
 		svc.option(form.Value, 'admin_listen', _('管理 API 监听'),
 			_('127.0.0.1:8080 仅本机; 暴露到 LAN 前务必设置 admin_token'));
 		svc.option(form.Value, 'admin_token', _('管理 API 令牌'),
 			_('留空则管理 API 不校验 (仅建议配合 127.0.0.1 监听)'));
+		svc.option(form.Value, 'vpn_server', _('VPN 服务端地址 (IKEv2)'),
+			_('本机 LAN IP, 写入 iOS 描述文件。改了 LAN IP 必须重新生成描述文件, 否则 iPhone VPN 连不上'));
 
-		// ---- 虚拟定位坐标 (非 UCI, 走 wlocop CLI) ----
+		// ---------- 2) 运行状态 ----------
+		var wlocopRunning = outLines(data[2]).length > 0;
+		var charonRunning = outLines(data[3]).length > 0;
+		var logLines = outLines(data[4]);
+		var patchCount = logLines.filter(function (l) { return l.indexOf('[patch]') >= 0; }).length;
+		var handshakeErrors = logLines.filter(function (l) { return l.indexOf('TLS handshake error') >= 0; }).length;
+		var caExists = !!data[5];
+
+		var svcMsg = E('span', {}, [ '' ]);
+
+		function doCtl(action) {
+			svcMsg.textContent = _('执行中…');
+			return fs.exec('/etc/init.d/wlocop', [action]).then(function () {
+				svcMsg.textContent = _('已完成: ') + action;
+				window.setTimeout(function () { window.location.reload(); }, 800);
+			}).catch(function (e) {
+				svcMsg.textContent = _('失败: ') + (e && e.message ? e.message : e);
+			});
+		}
+
+		var statusNodes = [
+			kvRow(_('wlocop 服务'), label(wlocopRunning, '运行中', '未运行')),
+			kvRow(_('strongSwan (IKEv2 VPN)'), label(charonRunning, 'charon 运行中', 'charon 未运行')),
+			kvRow(_('证书'), label(caExists, 'CA 已生成', 'CA 缺失, 需重新签发')),
+			kvRow(_('WLOC 改写命中'), E('span', {
+				'class': 'label ' + (patchCount > 0 ? 'success' : 'warning')
+			}, [ String(patchCount) + _(' 次') ])),
+			kvRow(_('TLS 握手失败'), E('span', {
+				'class': 'label ' + (handshakeErrors > 0 ? 'warning' : 'success')
+			}, [ String(handshakeErrors) + _(' 次') ]))
+		];
+
+		statusNodes.push(E('div', { 'class': 'cbi-page-actions' }, [
+			E('button', { 'class': 'cbi-button cbi-button-reload', 'click': function () { doCtl('restart'); } },
+				[ _('重启 wlocop') ]), ' ',
+			E('button', { 'class': 'cbi-button', 'click': function () { doCtl('start'); } },
+				[ _('启动') ]), ' ',
+			E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function () { doCtl('stop'); } },
+				[ _('停止') ]), ' ',
+			svcMsg
+		]));
+
+		if (!charonRunning) {
+			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				_('strongSwan 未运行: iPhone 不连 VPN 就不会信任自签 CA, WLOC 改写不会生效。')
+			]));
+		}
+		if (patchCount === 0 && handshakeErrors > 0) {
+			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				_('握手失败多但从未改写成功 = iPhone 尚未连上 VPN 或未开启证书完全信任。')
+			]));
+		}
+
+		var statusPanel = panel(_('运行状态'), statusNodes);
+
+		// ---------- 3) 虚拟坐标 ----------
 		var lat = E('input', { 'class': 'cbi-input-text', 'value': String(coord.latitude != null ? coord.latitude : '') });
 		var lon = E('input', { 'class': 'cbi-input-text', 'value': String(coord.longitude != null ? coord.longitude : '') });
 		var acc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.accuracy != null ? coord.accuracy : 25) });
-		var status = E('span', { 'class': coord.enabled ? 'label success' : 'label warning' },
-			[ coord.enabled ? _('已启用') : _('未启用') ]);
-		var msg = E('span', {}, [ '' ]);
+		var coordMsg = E('span', {}, [ '' ]);
+
+		function withMsg(promise) {
+			coordMsg.textContent = _('处理中…');
+			return promise.then(function () {
+				coordMsg.textContent = _('已保存');
+			}).catch(function (e) {
+				coordMsg.textContent = _('失败: ') + (e && e.message ? e.message : e);
+			});
+		}
 
 		function saveCoord() {
-			msg.textContent = _('保存中…');
-			fs.exec('/usr/bin/wlocop', ['set', '-lat', lat.value, '-lon', lon.value, '-acc', acc.value])
-				.then(function () {
-					status.textContent = _('已启用');
-					status.className = 'label success';
-					msg.textContent = _('坐标已保存');
-				})
-				.catch(function (e) {
-					msg.textContent = _('保存失败: ') + e;
-				});
+			return withMsg(fs.exec('/usr/bin/wlocop', ['set', '-lat', lat.value, '-lon', lon.value, '-acc', acc.value]));
 		}
 
 		function clearCoord() {
-			msg.textContent = _('清除中…');
-			fs.exec('/usr/bin/wlocop', ['clear'])
-				.then(function () {
-					status.textContent = _('未启用');
-					status.className = 'label warning';
-					msg.textContent = _('已停用虚拟定位');
-				})
-				.catch(function (e) {
-					msg.textContent = _('清除失败: ') + e;
-				});
+			return withMsg(fs.exec('/usr/bin/wlocop', ['clear'])).then(function () {
+				coordMsg.textContent = _('已停用虚拟定位');
+			});
 		}
 
-		var saveBtn = E('button', {
-			'class': 'cbi-button cbi-button-apply',
-			'click': saveCoord
-		}, [ _('保存坐标') ]);
-		var clearBtn = E('button', {
-			'class': 'cbi-button cbi-button-remove',
-			'click': clearCoord
-		}, [ _('清除（停用定位）') ]);
+		var presets = [
+			[ _('北京天安门'), 39.9087, 116.3975 ],
+			[ _('上海人民广场'), 31.2304, 121.4737 ],
+			[ _('广州塔'), 23.1065, 113.3245 ]
+		];
+		var presetRow = E('div', { 'class': 'btn-group' }, presets.map(function (p) {
+			return E('button', {
+				'class': 'cbi-button',
+				'click': function () {
+					lat.value = p[1];
+					lon.value = p[2];
+					acc.value = 25;
+				}
+			}, [ p[0] ]);
+		}));
 
-		function row(label, input) {
-			return E('div', { 'class': 'cbi-value' }, [
-				E('label', { 'class': 'cbi-value-title' }, [ label ]),
-				E('div', { 'class': 'cbi-value-field' }, [ input ])
-			]);
-		}
-
-		var coordPanel = E('div', { 'class': 'cbi-map' }, [
-			E('h2', {}, [ _('虚拟定位坐标') ]),
-			E('div', { 'class': 'cbi-section' }, [
-				E('p', {}, [ _('当前状态：'), status ]),
-				row(_('纬度'), lat),
-				row(_('经度'), lon),
-				row(_('精度 (米)'), acc),
-				E('div', { 'class': 'cbi-page-actions' }, [ saveBtn, ' ', clearBtn, ' ', msg ])
+		var coordPanel = panel(_('虚拟定位坐标'), [
+			kvRow(_('当前状态'), label(coord.enabled, '已启用', '未启用')),
+			kvRow(_('纬度'), lat),
+			kvRow(_('经度'), lon),
+			kvRow(_('精度 (米)'), acc),
+			kvRow(_('快捷预设'), presetRow),
+			E('div', { 'class': 'cbi-page-actions' }, [
+				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': saveCoord }, [ _('保存坐标') ]), ' ',
+				E('button', { 'class': 'cbi-button cbi-button-remove', 'click': clearCoord }, [ _('清除（停用定位）') ]), ' ',
+				coordMsg
 			])
-		]);
+		], _('坐标请设在与你真实位置明显不同的地方, 否则验证时看不出变化'));
 
-		return [ m, coordPanel ];
+		// ---------- 4) 描述文件 / iOS 侧 ----------
+		var profileMsg = E('span', {}, [ '' ]);
+		var host = (window.location && window.location.hostname) ? window.location.hostname : '';
+		var profileURL = 'http://' + host + '/wlocop-ca.mobileconfig';
+		var vpnServer = uci.get('wlocop', '@wlocop[0]', 'vpn_server') || '';
+
+		function reissue(mode) {
+			profileMsg.textContent = _('处理中…');
+			return fs.exec('/usr/bin/wlocop-reissue', [mode]).then(function (out) {
+				profileMsg.textContent = text(out) || _('完成');
+			}).catch(function (e) {
+				profileMsg.textContent = _('失败: ') + (e && e.message ? e.message : e);
+			});
+		}
+
+		var profilePanel = panel(_('iOS 描述文件 / IKEv2 VPN'), [
+			kvRow(_('描述文件下载地址'), E('span', {}, [
+				E('a', { 'href': profileURL, 'target': '_blank', 'rel': 'noreferrer' }, [ profileURL ])
+			])),
+			kvRow(_('VPN 服务端'), E('span', {}, [ String(vpnServer || '(未配置, 将取 LAN IP)') ])),
+			kvRow(_('VPN 账号'), E('span', {}, [ 'wlocop / wlocop（已内嵌到描述文件, 无需手输）' ])),
+			E('div', { 'class': 'cbi-page-actions' }, [
+				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function () { reissue('profile'); } },
+					[ _('重新生成描述文件') ]), ' ',
+				E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function () { reissue('ca'); } },
+					[ _('重新签发 CA（需重装描述文件）') ]), ' ',
+				profileMsg
+			]),
+			E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				_('iPhone 三步: ① Safari 打开上面的地址安装描述文件（注意是 http, 不是 https, 443 已被 wlocop 占用）; ' +
+				  '② 设置 → 通用 → 关于本机 → 证书信任设置 → 开启 wlocop Root CA 完全信任; ' +
+				  '③ 设置 → VPN → 连接 wlocop VPN, 然后在室内打开「地图」触发网络定位。')
+			]),
+			E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				_('该机制依赖 Apple 尚未封堵的行为, 仅 iOS ≤ 27 beta5 有效, 后续版本失效属正常。')
+			])
+		], _('「重新生成描述文件」沿用现有证书, iPhone 已信任则无需重装; 「重新签发 CA」会让旧根证书失效'));
+
+		// ---------- 5) 运行日志 ----------
+		var logBox = E('textarea', {
+			'class': 'cbi-input-textarea',
+			'readonly': 'readonly',
+			'style': 'width:100%;height:220px;font-family:monospace;font-size:12px',
+			'wrap': 'off'
+		}, [ logLines.slice(-60).join('\n') ]);
+
+		var logPanel = panel(_('运行日志'), [
+			E('div', {}, [ logBox ]),
+			E('div', { 'class': 'cbi-page-actions' }, [
+				E('button', {
+					'class': 'cbi-button cbi-button-reload',
+					'click': function () { window.location.reload(); }
+				}, [ _('刷新') ])
+			])
+		], _('仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写 WLOC 坐标” 即表示成功'));
+
+		return [ m, statusPanel, coordPanel, profilePanel, logPanel ];
 	}
 });

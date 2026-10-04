@@ -8,6 +8,7 @@
 
 # 临时探查/生成脚本
 _*.py
+_ci_ref/
 
 # OS / 编辑器
 .DS_Store

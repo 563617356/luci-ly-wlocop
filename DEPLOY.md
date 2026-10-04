@@ -90,7 +90,10 @@ mkdir -p /etc/wlocop /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private
 
 > **参数名注意**：是 `-out`（证书目录）和 `-www`（mobileconfig 输出目录），**不是** `-outDir`。
 > mobileconfig 默认输出到 `-www` 指定的目录（示例 `/www/wlocop-ca.mobileconfig`），
-> 这样 iPhone 可直接访问 `https://<路由器IP>/wlocop-ca.mobileconfig` 下载安装。
+> 这样 iPhone 可直接访问 `http://<路由器IP>/wlocop-ca.mobileconfig` 下载安装。
+>
+> ⚠️ **必须是 `http`，不是 `https`**：wlocop 自己占用了 **443**（这是它做 TLS 终结的端口），
+> uhttpd 只监听 **80**。用 https 访问会连到 wlocop，返回 `Not Found` 而非描述文件。
 
 `genca` 会产出：
 
@@ -231,7 +234,9 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 
 ## 六、iPhone 侧操作
 
-1. **取 mobileconfig**：Safari 打开 `https://192.168.5.2/wloc-ui/` → 页面底部「下载描述文件」→ 保存到本机（或 AirDrop / 文件 App 传到 iPhone）。
+1. **取 mobileconfig**：iPhone Safari 直接打开 **`http://192.168.5.2/wlocop-ca.mobileconfig`**
+   （走 uhttpd 的 80 端口。**别用 https** —— 443 是 wlocop 的，会返回 Not Found）。
+   也可以到 `https://192.168.5.2/wloc-ui/` 选点页底部点「下载描述文件」。
 2. **安装**：`设置 → 通用 → VPN与设备管理` → 安装「wlocop」描述文件。
 3. **完全信任 CA**：`设置 → 通用 → 关于本机 → 证书信任设置` → 开启「wlocop Root CA」的完全信任开关。
 4. **连 VPN**：`设置 → VPN` → 连接「wlocop」（OnDemand 会仅对 gs-loc 域名自动连，也可手动连）。

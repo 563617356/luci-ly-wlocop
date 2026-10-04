@@ -601,10 +601,16 @@ func writePEM(path, typ string, der []byte) {
 }
 
 // writeMobileConfig 生成 Apple 配置描述文件, 内嵌 CA 证书, 供 iPhone Safari 一键安装。
+//
+// ⚠️ 坑: 下面 plist 模板里 %s 的**出现顺序**是
+//     data(caDER) → CA payload UUID → vpnPayload → 根 PayloadUUID
+//   而 vpnPayload 又是一个多行的 <dict> 块。一旦实参顺序写错, vpnPayload 会被
+//   拼进某个 <string>...</string> 里, 产出结构非法的 plist —— iOS 安装时只会笼统
+//   报「描述文件安装失败」, 很难排查。改动模板或增删 key 时必须同步核对顺序。
 func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 	_ = os.MkdirAll(wwwDir, 0755)
-	uuid1 := randUUID()
-	uuid2 := randUUID()
+	uuid1 := randUUID()  // CA payload UUID（VPN payload 通过 PayloadCertificateUUID 引用它）
+	uuid2 := randUUID()  // 根 Configuration payload UUID
 	vpnUUID := randUUID()
 	// 把 CA payload 的 UUID 关联到 VPN payload: iOS 用这份 CA 验证 IKEv2 服务器证书,
 	// 避免连接时弹「服务器证书不受信任」。
@@ -649,7 +655,7 @@ func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 	<integer>1</integer>
 </dict>
 </plist>
-`, b64(caDER), uuid1, uuid2, vpnPayload)
+`, b64(caDER), uuid1, vpnPayload, uuid2)
 	out := wwwDir + "/wlocop-ca.mobileconfig"
 	return os.WriteFile(out, []byte(plist), 0644)
 }

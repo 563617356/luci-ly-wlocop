@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/xml"
 	"io"
 	"math"
 	"net/http"
@@ -144,6 +146,41 @@ func TestGenCA(t *testing.T) {
 	}
 	if !strings.Contains(string(mc), "com.apple.security.root") {
 		t.Fatal("mobileconfig 内容异常")
+	}
+
+	// 5) mobileconfig 必须是结构合法的 plist。
+	//    历史 bug: fmt.Sprintf 的实参顺序与模板里 %s 的出现顺序不一致时,
+	//    整个 VPN payload 会被塞进某个 <string> 里, 产出 iOS 装不上的非法 plist,
+	//    而 iOS 只会笼统提示「安装失败」。此处用 XML 解析器 + payload 数量断言拦截该回归。
+	dec := xml.NewDecoder(bytes.NewReader(mc))
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("mobileconfig 不是合法 XML (vpnPayload 很可能错位了): %v", err)
+		}
+	}
+
+	s := string(mc)
+	for _, bad := range []string{"<string>\t<dict>", "<string><dict>", "<string>\n<dict>"} {
+		if strings.Contains(s, bad) {
+			t.Fatalf("存在错位的 payload: <string> 内嵌了 <dict>（%q）", bad)
+		}
+	}
+	if strings.Contains(s, "<key>PayloadContent</key>") == false {
+		t.Fatal("缺少 PayloadContent")
+	}
+	if n := strings.Count(s, "com.apple.vpn.managed"); n != 1 {
+		t.Fatalf("VPN payload 数量异常, 期望 1 份, 实际 %d", n)
+	}
+	if n := strings.Count(s, "com.apple.security.root"); n != 1 {
+		t.Fatalf("CA payload 数量异常, 期望 1 份, 实际 %d", n)
+	}
+	if strings.Count(s, "<dict>") != strings.Count(s, "</dict>") {
+		t.Fatalf("<dict> 与 </dict> 数量不匹配: %d vs %d",
+			strings.Count(s, "<dict>"), strings.Count(s, "</dict>"))
 	}
 }
 

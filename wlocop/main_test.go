@@ -16,84 +16,197 @@ import (
 	"time"
 )
 
-// 构造假 WLOC 响应: field1=lat field2=lon field3=acc (varint), field9 透传
-func buildFakeWloc(lat, lon float64, acc int) []byte {
-	parts := [][]byte{
-		encodeField(1, 0, uint64(math.Round(lat*1e8))),
-		encodeField(2, 0, uint64(math.Round(lon*1e8))),
-		encodeField(3, 0, uint64(acc)),
-		// field9 = wire type 2 (length-delimited) 透传: tag + length + payload
-		append(append(writeVarint(9<<3|2), writeVarint(3)...), 0xAA, 0xBB, 0xCC),
-	}
+// ===================== WLOC protobuf 改写测试 (嵌套 message + 信封, 结构取自 OpenHRTT/wloc BSSIDApp.pb.swift) =====================
+
+func makeLocationBytes(lat, lon int64, acc int) []byte {
 	var out []byte
-	for _, p := range parts {
-		out = append(out, p...)
+	out = append(out, writeVarint(1<<3|0)...) // field 1 latitude
+	out = append(out, writeVarint(uint64(lat))...)
+	out = append(out, writeVarint(2<<3|0)...) // field 2 longitude
+	out = append(out, writeVarint(uint64(lon))...)
+	out = append(out, writeVarint(3<<3|0)...) // field 3 horizontal_accuracy
+	out = append(out, writeVarint(uint64(acc))...)
+	out = append(out, writeVarint(4<<3|0)...) // field 4 unknown_value4 (透传校验)
+	out = append(out, writeVarint(999)...)
+	return out
+}
+
+func makeWifiDeviceBytes(bssid string, loc []byte) []byte {
+	var out []byte
+	out = append(out, writeVarint(1<<3|2)...) // field 1 bssid string
+	out = append(out, writeVarint(uint64(len(bssid)))...)
+	out = append(out, []byte(bssid)...)
+	out = append(out, writeVarint(2<<3|2)...) // field 2 location message
+	out = append(out, writeVarint(uint64(len(loc)))...)
+	out = append(out, loc...)
+	return out
+}
+
+func makeAppleWLocBytes(wds ...[]byte) []byte {
+	var out []byte
+	for _, wd := range wds {
+		out = append(out, writeVarint(2<<3|2)...) // field 2 wifi_devices (repeated)
+		out = append(out, writeVarint(uint64(len(wd)))...)
+		out = append(out, wd...)
 	}
 	return out
 }
 
-func fieldValue(b []byte, no int) (uint64, bool) {
-	fields, err := parseProtobuf(b)
+// inspectLoc 从改写后的 body (可能带信封) 中取首个 wifi_device 的 location 坐标,
+// 并校验透传字段 field4=999 是否保留。
+func inspectLoc(body []byte) (lat, lon, acc int64, passthrough bool, ok bool) {
+	inner, _ := stripEnvelope(body)
+	fields, err := parseFields(inner)
 	if err != nil {
-		return 0, false
+		return 0, 0, 0, false, false
 	}
 	for _, f := range fields {
-		if f.fieldNo == no && f.wireType == 0 {
-			return f.value, true
+		if f.no != 2 || f.wt != 2 {
+			continue
+		}
+		wd, err := innerData(f.content)
+		if err != nil {
+			continue
+		}
+		wdf, err := parseFields(wd)
+		if err != nil {
+			continue
+		}
+		for _, g := range wdf {
+			if g.no != 2 || g.wt != 2 {
+				continue
+			}
+			loc, err := innerData(g.content)
+			if err != nil {
+				continue
+			}
+			locf, err := parseFields(loc)
+			if err != nil {
+				continue
+			}
+			var latV, lonV, accV, passV uint64
+			for _, h := range locf {
+				switch h.no {
+				case 1:
+					v, _, _ := readVarint(h.content, 0)
+					latV = v
+				case 2:
+					v, _, _ := readVarint(h.content, 0)
+					lonV = v
+				case 3:
+					v, _, _ := readVarint(h.content, 0)
+					accV = v
+				case 4:
+					v, _, _ := readVarint(h.content, 0)
+					passV = v
+				}
+			}
+			return int64(latV), int64(lonV), int64(accV), passV == 999, true
 		}
 	}
-	return 0, false
+	return 0, 0, 0, false, false
 }
 
 func TestPatchWloc(t *testing.T) {
-	orig := buildFakeWloc(31.2304, 121.4737, 25) // 上海
+	loc := makeLocationBytes(int64(math.Round(31.2304*1e8)), int64(math.Round(121.4737*1e8)), 25)
+	wd := makeWifiDeviceBytes("aa:bb:cc:dd:ee:ff", loc)
+	pb := makeAppleWLocBytes(wd)
+	orig := wrapEnvelope(pb) // 带信封
 
-	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25)
+	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25) // 北京
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !changed {
 		t.Fatal("expected changed=true")
 	}
-
-	lat, ok := fieldValue(patched, 1)
-	if !ok || math.Abs(float64(lat)/1e8-39.9042) > 1e-7 {
+	lat, lon, acc, passthrough, ok := inspectLoc(patched)
+	if !ok {
+		t.Fatal("改写后取不到 location")
+	}
+	if math.Abs(float64(lat)/1e8-39.9042) > 1e-7 {
 		t.Fatalf("lat 改写错误: %v", float64(lat)/1e8)
 	}
-	lon, ok := fieldValue(patched, 2)
-	if !ok || math.Abs(float64(lon)/1e8-116.4074) > 1e-7 {
+	if math.Abs(float64(lon)/1e8-116.4074) > 1e-7 {
 		t.Fatalf("lon 改写错误: %v", float64(lon)/1e8)
 	}
-	acc, _ := fieldValue(patched, 3)
 	if acc != 25 {
 		t.Fatalf("acc 错误: %d", acc)
 	}
-
-	// 透传字段 field9 应保留
-	fields, _ := parseProtobuf(patched)
-	var passthrough []byte
-	for _, f := range fields {
-		if f.fieldNo == 9 {
-			passthrough = f.raw
-		}
+	if len(patched) < 10 || patched[0] != 0x00 || patched[1] != 0x01 {
+		t.Fatal("信封未保留")
 	}
-	if len(passthrough) == 0 || passthrough[len(passthrough)-1] != 0xCC {
-		t.Fatal("field9 透传失败")
+	if !passthrough {
+		t.Fatal("透传字段 field4=999 丢失")
 	}
 
-	// 反向: 改回上海, 应与原坐标一致
+	// 反向改写回上海
 	back, _, _ := patchWloc(patched, 31.2304, 121.4737, 25)
-	latB, _ := fieldValue(back, 1)
-	lonB, _ := fieldValue(back, 2)
-	if math.Abs(float64(latB)/1e8-31.2304) > 1e-7 || math.Abs(float64(lonB)/1e8-121.4737) > 1e-7 {
+	latB, lonB, _, _, okB := inspectLoc(back)
+	if !okB || math.Abs(float64(latB)/1e8-31.2304) > 1e-7 || math.Abs(float64(lonB)/1e8-121.4737) > 1e-7 {
 		t.Fatal("反向改写不一致")
 	}
 
-	// 非坐标响应应原样返回
-	nonLoc := encodeField(7, 0, 123)
-	same, changed2, _ := patchWloc(nonLoc, 1, 2, 25)
-	if changed2 || string(same) != string(nonLoc) {
-		t.Fatal("非坐标响应不应改写")
+	// 裸 protobuf (无信封) 也应能改写
+	bare, changed2, err2 := patchWloc(pb, 23.1065, 113.3245, 25) // 广州
+	if err2 != nil || !changed2 {
+		t.Fatalf("裸 protobuf 改写失败: err=%v changed=%v", err2, changed2)
+	}
+	latG, lonG, _, _, okG := inspectLoc(bare)
+	if !okG || math.Abs(float64(latG)/1e8-23.1065) > 1e-7 || math.Abs(float64(lonG)/1e8-113.3245) > 1e-7 {
+		t.Fatal("裸 protobuf 改写不一致")
+	}
+}
+
+// TestPatchWlocGzip 验证真实链路: Apple 的 /clls/wloc 响应是 gzip(envelope+protobuf),
+// patchWloc 必须能 gunzip → 改写 → 重新 gzip, 且解压后坐标正确、信封保留。
+func TestPatchWlocGzip(t *testing.T) {
+	loc := makeLocationBytes(int64(math.Round(31.2304*1e8)), int64(math.Round(121.4737*1e8)), 25)
+	wd := makeWifiDeviceBytes("aa:bb:cc:dd:ee:ff", loc)
+	pb := makeAppleWLocBytes(wd)
+	orig := wrapEnvelope(pb) // 带信封
+
+	gz, err := gzipData(orig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gz) < 2 || gz[0] != 0x1f || gz[1] != 0x8b {
+		t.Fatal("gzipData 未产出合法 gzip 头")
+	}
+
+	patched, changed, err := patchWloc(gz, 39.9042, 116.4074, 25) // 北京
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("gzip 路径 expected changed=true")
+	}
+	// 改写后仍是 gzip
+	if len(patched) < 2 || patched[0] != 0x1f || patched[1] != 0x8b {
+		t.Fatal("gzip 路径改写后未保持 gzip 压缩")
+	}
+	dec, err := gunzipData(patched)
+	if err != nil {
+		t.Fatalf("gzip 路径改写后无法解压: %v", err)
+	}
+	lat, lon, acc, passthrough, ok := inspectLoc(dec)
+	if !ok {
+		t.Fatal("gzip 路径改写后取不到 location")
+	}
+	if math.Abs(float64(lat)/1e8-39.9042) > 1e-7 {
+		t.Fatalf("gzip lat 改写错误: %v", float64(lat)/1e8)
+	}
+	if math.Abs(float64(lon)/1e8-116.4074) > 1e-7 {
+		t.Fatalf("gzip lon 改写错误: %v", float64(lon)/1e8)
+	}
+	if acc != 25 {
+		t.Fatalf("gzip acc 错误: %d", acc)
+	}
+	if !passthrough {
+		t.Fatal("gzip 路径透传字段 field4=999 丢失")
+	}
+	if dec[0] != 0x00 || dec[1] != 0x01 {
+		t.Fatal("gzip 路径信封未保留")
 	}
 }
 

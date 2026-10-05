@@ -14,6 +14,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -139,14 +141,36 @@ func writeVarint(v uint64) []byte {
 	return out
 }
 
+// ===================== WLOC protobuf 改写 =====================
+//
+// Apple WLOC 响应结构 (取自 OpenHRTT/wloc 的 BSSIDApp.pb.swift, 已验证 iOS 17):
+//   AppleWLoc {                  // 顶层 message (proto name "AppleWLoc")
+//     repeated WifiDevice wifi_devices = 2;
+//   }
+//   WifiDevice {
+//     string bssid      = 1;
+//     Location location = 2;     // 嵌套 message
+//   }
+//   Location {
+//     int64 latitude           = 1;  // round(lat * 1e8)
+//     int64 longitude          = 2;  // round(lon * 1e8)
+//     int64 horizontal_accuracy = 3;
+//     // 其余字段原样保留
+//   }
+// 响应外层还包了一个信封: 8 字节固定前缀 + 2 字节大端长度 + protobuf 裸数据
+// (参考 OpenHRTT AppWLocMutator.responsePrefix)。
+
 type pfield struct {
-	fieldNo  int
-	wireType int
-	value    uint64
-	raw      []byte
+	no      int
+	wt      int
+	tag     []byte // varint tag (key) 字节
+	content []byte // wt==2: varint(len)+data; 其余: 值字节
+	raw     []byte // 完整字段字节 = tag + content (用于 round-trip 回写)
 }
 
-func parseProtobuf(b []byte) ([]pfield, error) {
+// parseFields 把一段 protobuf 字节解析为字段列表。
+// 每个字段保留 raw (完整 wire 编码), 改写时原样回写, 保证 unknown 字段不丢。
+func parseFields(b []byte) ([]pfield, error) {
 	var fields []pfield
 	pos := 0
 	for pos < len(b) {
@@ -156,81 +180,210 @@ func parseProtobuf(b []byte) ([]pfield, error) {
 			return nil, err
 		}
 		pos = np
-		fieldNo := int(key >> 3)
-		wireType := int(key & 7)
-		if fieldNo == 0 {
+		no := int(key >> 3)
+		wt := int(key & 7)
+		if no == 0 {
 			return nil, fmt.Errorf("invalid protobuf field 0 at %d", start)
 		}
-		var value uint64
-		switch wireType {
+		var content []byte
+		switch wt {
 		case 0:
 			v, np2, err := readVarint(b, pos)
 			if err != nil {
 				return nil, err
 			}
-			value = v
+			content = b[pos:np2]
 			pos = np2
+			_ = v
 		case 1:
+			content = b[pos : pos+8]
 			pos += 8
 		case 2:
 			ln, np2, err := readVarint(b, pos)
 			if err != nil {
 				return nil, err
 			}
+			content = b[pos : np2+int(ln)]
 			pos = np2 + int(ln)
 		case 5:
+			content = b[pos : pos+4]
 			pos += 4
 		default:
-			return nil, fmt.Errorf("unsupported wire type %d", wireType)
+			return nil, fmt.Errorf("unsupported wire type %d at %d", wt, start)
 		}
-		raw := make([]byte, pos-start)
-		copy(raw, b[start:pos])
-		fields = append(fields, pfield{fieldNo: fieldNo, wireType: wireType, value: value, raw: raw})
+		fields = append(fields, pfield{
+			no:      no,
+			wt:      wt,
+			tag:     append([]byte{}, b[start:np]...),
+			content: append([]byte{}, content...),
+			raw:     append([]byte{}, b[start:pos]...),
+		})
 	}
 	return fields, nil
 }
 
-func encodeField(fieldNo, wireType int, value uint64) []byte {
-	tag := writeVarint(uint64(fieldNo<<3 | wireType))
-	if wireType == 0 {
-		return append(tag, writeVarint(value)...)
+// serializeFields 把字段列表拼回 protobuf 字节 (用 raw, 保证 round-trip 安全)。
+func serializeFields(fields []pfield) []byte {
+	var out []byte
+	for _, f := range fields {
+		out = append(out, f.raw...)
 	}
-	return tag
+	return out
 }
 
-// patchWloc 解析 WLOC 响应, 改写 field1=lat field2=lon field3=acc (varint=round(坐标*1e8)),
-// 其余字段原样透传。若缺 field1/field2 则原样返回 (changed=false)。
-func patchWloc(resp []byte, lat, lon float64, acc int) ([]byte, bool, error) {
-	fields, err := parseProtobuf(resp)
+// setVarintField 把 fields 中 no 号且 wt==0 的字段值改为 v (重编码 raw)。
+func setVarintField(fields []pfield, no int, v uint64) []pfield {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 0 {
+			fields[i].content = writeVarint(v)
+			fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+		}
+	}
+	return fields
+}
+
+// innerData 从 wt==2 字段的 content 中剥出内层 message 字节 (跳过长度前缀)。
+func innerData(content []byte) ([]byte, error) {
+	ln, dp, err := readVarint(content, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dp+int(ln) > len(content) {
+		return nil, fmt.Errorf("nested message length overflow")
+	}
+	return content[dp : dp+int(ln)], nil
+}
+
+// stripEnvelope 去掉 Apple WLOC 响应的 8 字节前缀 + 2 字节大端长度信封。
+// 不匹配则原样返回 (兼容抓包得到的裸 protobuf)。
+func stripEnvelope(body []byte) ([]byte, bool) {
+	prefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
+	if len(body) >= 10 && bytes.Equal(body[:8], prefix) {
+		length := int(body[8])<<8 | int(body[9])
+		if 10+length <= len(body) {
+			return body[10 : 10+length], true
+		}
+	}
+	return body, false
+}
+
+// wrapEnvelope 把 protobuf 裸数据重新包回响应信封。
+func wrapEnvelope(p []byte) []byte {
+	out := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
+	out = append(out, byte((len(p)>>8)&0xff), byte(len(p)&0xff))
+	return append(out, p...)
+}
+
+// rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的 lat/lon/acc。
+// 返回 (改写后 protobuf, 是否改动, 错误)。
+func rewriteWLoc(pb []byte, lat, lon float64, acc int) ([]byte, bool, error) {
+	fields, err := parseFields(pb)
 	if err != nil {
 		return nil, false, err
 	}
-	hasLat, hasLon := false, false
-	for _, f := range fields {
-		if f.fieldNo == 1 && f.wireType == 0 {
-			hasLat = true
+	changed := false
+	// 顶层 AppleWLoc: field 2 = repeated WifiDevice (wt==2)
+	for i := range fields {
+		if fields[i].no != 2 || fields[i].wt != 2 {
+			continue
 		}
-		if f.fieldNo == 2 && f.wireType == 0 {
-			hasLon = true
+		wd, err := innerData(fields[i].content)
+		if err != nil {
+			return nil, false, err
 		}
+		wdf, err := parseFields(wd)
+		if err != nil {
+			return nil, false, err
+		}
+		// WifiDevice: field 2 = Location (wt==2)
+		for j := range wdf {
+			if wdf[j].no != 2 || wdf[j].wt != 2 {
+				continue
+			}
+			loc, err := innerData(wdf[j].content)
+			if err != nil {
+				return nil, false, err
+			}
+			locf, err := parseFields(loc)
+			if err != nil {
+				return nil, false, err
+			}
+			locf = setVarintField(locf, 1, uint64(math.Round(lat*1e8))) // latitude
+			locf = setVarintField(locf, 2, uint64(math.Round(lon*1e8))) // longitude
+			locf = setVarintField(locf, 3, uint64(acc))                 // horizontal_accuracy
+			newLoc := serializeFields(locf)
+			wdf[j].content = append(append([]byte{}, writeVarint(uint64(len(newLoc)))...), newLoc...)
+			wdf[j].raw = append(append([]byte{}, wdf[j].tag...), wdf[j].content...)
+			changed = true
+		}
+		newWd := serializeFields(wdf)
+		fields[i].content = append(append([]byte{}, writeVarint(uint64(len(newWd)))...), newWd...)
+		fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
 	}
-	if !hasLat || !hasLon {
-		return resp, false, nil
+	if !changed {
+		return pb, false, nil
 	}
-	var out []byte
-	for _, f := range fields {
-		switch {
-		case f.fieldNo == 1 && f.wireType == 0:
-			out = append(out, encodeField(1, 0, uint64(math.Round(lat*1e8)))...)
-		case f.fieldNo == 2 && f.wireType == 0:
-			out = append(out, encodeField(2, 0, uint64(math.Round(lon*1e8)))...)
-		case f.fieldNo == 3 && f.wireType == 0:
-			out = append(out, encodeField(3, 0, uint64(acc))...)
-		default:
-			out = append(out, f.raw...)
+	return serializeFields(fields), true, nil
+}
+
+// patchWloc 改写 WLOC 响应坐标。
+// Apple 的 /clls/wloc 响应是 gzip 压缩的 (Content-Encoding: gzip), 且可能带信封,
+// 内部自动 gunzip → 剥/包信封 → 改写嵌套坐标 → 重新 gzip。
+func patchWloc(body []byte, lat, lon float64, acc int) ([]byte, bool, error) {
+	wasGzip := false
+	data := body
+	if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+		wasGzip = true
+		gz, err := gunzipData(body)
+		if err != nil {
+			return nil, false, fmt.Errorf("gunzip: %w", err)
 		}
+		data = gz
+	}
+
+	inner, hadEnv := stripEnvelope(data)
+	pb, changed, err := rewriteWLoc(inner, lat, lon, acc)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return body, false, nil
+	}
+	out := pb
+	if hadEnv {
+		out = wrapEnvelope(pb)
+	}
+	if wasGzip {
+		gz, err := gzipData(out)
+		if err != nil {
+			return nil, false, fmt.Errorf("gzip: %w", err)
+		}
+		out = gz
 	}
 	return out, true, nil
+}
+
+// gunzipData 解压 gzip 流。
+func gunzipData(b []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
+
+// gzipData 压缩为 gzip 流 (默认压缩级别, 含 zlib 头)。
+func gzipData(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(b); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // ===================== 上游 (真实 Apple) 客户端 =====================
@@ -426,6 +579,19 @@ func newHandler(st *store, up *http.Client) http.Handler {
 					body = patched
 				} else if err != nil {
 					log.Printf("[patch] 改写失败: %v", err)
+					// 诊断: 打印响应前若干字节 hex, 确认真实信封/格式
+					// body 是 gzip, 解压后再看才有意义
+					diag := body
+					if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+						if gz, gerr := gunzipData(body); gerr == nil {
+							diag = gz
+						}
+					}
+					n := len(diag)
+					if n > 48 {
+						n = 48
+					}
+					log.Printf("[patch] body[%d]=%s", len(diag), hex.EncodeToString(diag[:n]))
 				}
 			}
 		}

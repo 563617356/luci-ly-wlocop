@@ -219,16 +219,86 @@ setsid /usr/bin/wlocop >/tmp/wlocop.log 2>&1 &
 > ⚠️ 写成 `wlocop set 39.9087 116.3975 25`（位置参数）**不会报错但会存成 0,0**，务必用 `-lat/-lon/-acc`。
 > 另：坐标要设成**异地值**才能观测到改写效果，设成真实位置看不出差异。
 
-dnsmasq 劫持（让 gs-loc.apple.com 解析到路由器本机）：
+dnsmasq 劫持（让 gs-loc.apple.com 解析到**隧道 VIP**，见 §五之一为什么不是 LAN IP）：
 
 ```bash
-uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/192.168.5.2'
-uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/192.168.5.2'
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/10.7.0.1'
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/10.7.0.1'
 uci commit dhcp && /etc/init.d/dnsmasq restart
 ```
 
+验证：`nslookup gs-loc.apple.com 192.168.5.2` 应返回 **10.7.0.1**。
+
 > **与 OpenClash 共存**：已实测 openclash 链首条 `ip daddr @localnetwork return` 会放行目标=本机 `192.168.5.2` 的流量，
 > 因此隧道内 gs-loc→wlocop:443 **不经过 clash**，无需额外防火墙例外。lan 侧 `udp 500/4500` 默认 accept。
+
+---
+
+## 五之一、隧道专用 VIP（**必须，否则隧道永远 0 流量**）
+
+> ⚠️ 这是本方案最容易翻车、且现象最有迷惑性的一处。
+
+### 问题现象
+
+一切都"看起来正常"：描述文件装好了、IKEv2 显示已连接、`swanctl --list-sas` 里
+`ESTABLISHED`、手机也拿到了虚拟 IP —— 但 WLOC 永远改写不了，路由器日志一直是
+
+```
+http: TLS handshake error from 192.168.5.239:53478: EOF
+```
+
+细看会发现三处破绽：
+
+1. `swanctl --list-sas` 的 CHILD_SA 里 `in 0 bytes, 0 packets / out 0 bytes, 0 packets`，连着几分钟一动不动；
+2. 日志里握手失败的源 IP 是手机的 **LAN 地址 192.168.5.239**，而不是隧道 IP `10.0.0.1`；
+3. 也就是说 gs-loc 的请求**压根没进隧道**，还是从 WiFi 直连撞上假证书。
+
+### 根因
+
+iOS 的 IKEv2 客户端在 `IncludeAllNetworks = false` 时会**保留本地网络直连能力**。
+若受保护网段（`local_ts`）落在 iPhone 当前 WiFi 子网内 —— 例如 LAN 是
+`192.168.5.0/24`、`local_ts` 是 `192.168.5.2/32` —— iOS **不会**为目标地址安装
+`utun` 路由，而是继续走物理 WiFi。
+
+IANA/最长前缀匹配在这里救不了你：这条是 iOS 的策略路由优先级，不是子网掩码算出来的。
+
+### 解法
+
+给 wlocop 一个**刻意与 LAN 网段错开**的专用 VIP，让 iOS 无从套用"本地网络"例外：
+
+```bash
+ip addr add 10.7.0.1/32 dev br-lan          # 挂到 LAN 网桥上
+ip route get 10.7.0.1                        # 应返回: local 10.7.0.1 dev lo table local
+```
+
+然后三处同步指向它：
+
+| 位置 | 改成 |
+|---|---|
+| `/etc/swanctl/swanctl.conf` → `children.wlocop.local_ts` | `10.7.0.1/32`（不再是 LAN IP） |
+| dnsmasq 劫持目标 | `/gs-loc.apple.com/10.7.0.1`、`/gs-loc-cn.apple.com/10.7.0.1` |
+| `/etc/init.d/wlocop` | 启动时自动挂载 VIP（已内置，UCI 项 `wlocop.@wlocop[0].vip` / `vip_dev`） |
+
+```bash
+uci set wlocop.@wlocop[0].vip='10.7.0.1/32'
+uci set wlocop.@wlocop[0].vip_dev='br-lan'
+uci commit wlocop
+
+uci -q del dhcp.@dnsmasq[0].address
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/10.7.0.1'
+uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/10.7.0.1'
+uci commit dhcp && /etc/init.d/dnsmasq restart
+
+swanctl --load-all
+swanctl --terminate --ike wlocop    # 踢掉旧会话, 让 iPhone 用新 TS 重连
+```
+
+> **证书不用改**：TLS 侧用的是主机名 `gs-loc.apple.com`（走 DNS SAN），
+> IKE 侧用的还是 `192.168.5.2`（走 IP SAN），两者都不涉及 `10.7.0.1`，
+> 所以 **iPhone 不需要重装描述文件**，只需重新连一次 VPN。
+>
+> **为什么 VIP 不放在隧道 IP 池里**：`pools` 用 `10.0.0.0/24`，VIP 取 `10.7.0.1`
+> 避开了该段，防止 iOS 混淆对端地址。
 
 ---
 
@@ -243,6 +313,71 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 5. **触发网络定位**：到室内 / GPS 弱处打开「地图」App，等待其发起 WLOC 请求。
 
 > 选点页（`/wloc-ui/`）里设置的坐标需是**异地值**才能看出改写效果，设成真实位置则无观感差异。
+
+---
+
+## 六之一、日常怎么用（安装完成后的标准流程）
+
+描述文件只需安装一次，之后每天的「用」就四步：
+
+### ① iPhone 保持 VPN 连接
+
+`设置 → 通用 → VPN与设备管理 → VPN` → 点「wlocop」连上。
+状态栏出现 **VPN 图标** 是唯一的有效标志。
+
+> OnDemand 规则会在访问 `gs-loc.apple.com` 时自动拉起 VPN，理论上不用手动；
+> 但实测 iOS 有时不会自动触发，**建议直接常开**（隧道只护 `10.7.0.1/32`，
+> 其余流量照走 OpenClash，常开不费电也不影响上网）。
+
+### ② 确认 CA「完全信任」已打开
+
+`设置 → 通用 → 关于本机 → 证书信任设置` → 「wlocop Root CA」开关为 **绿**。
+
+> 这一步最容易漏。装完描述文件 ≠ 信任生效，iOS 把用户根证书默认置为「不信任」，
+> 必须手动打开这个开关。
+
+### ③ 在路由器上设目标坐标
+
+浏览器打开 LuCI：**`http://192.168.5.2` → 服务 → WLOC 虚拟定位 → 「虚拟定位坐标」**
+
+- 手填纬度/经度/精度 → 点「保存坐标」；
+- 或直接点快捷预设（北京天安门 / 上海人民广场 / 广州塔）后再保存；
+- 「清除（停用定位）」= 关掉改写，恢复真实位置。
+
+等价 CLI：
+
+```bash
+/usr/bin/wlocop set -lat 39.9087 -lon 116.3975 -acc 25   # 设置
+/usr/bin/wlocop get                                      # 查看
+/usr/bin/wlocop clear                                    # 停用
+```
+
+> ⚠️ **坐标一定要设成异地值**。设成你真实的经纬度，改写了也看不出任何变化，
+> 很容易误判成"没生效"。
+
+### ④ 触发 iPhone 重新发起网络定位
+
+iOS 不会实时轮询 WLOC，需要制造一次拉取时机：
+
+| 触发方式 | 说明 |
+|---|---|
+| **开关一次飞行模式** | 最可靠。关 → 等 5 秒 → 开，locationd 会重建网络定位 |
+| 打开「地图」App | 在室内 / GPS 弱的地方效果最好 |
+| 打开「天气」并刷新 | 同样会走 WLOC |
+| 重启 iPhone | 兜底手段 |
+
+触发后等 **10~30 秒**，回到 LuCI 页面刷新：
+
+- **「WLOC 改写命中」计数上涨** → 成功
+- 地图上的蓝点跳到你设的坐标 → 成功
+
+### 路由器的三个入口（记一下）
+
+| 用途 | 地址 |
+|---|---|
+| LuCI 管理页（设坐标 / 看状态 / 重启服务） | `http://192.168.5.2/cgi-bin/luci/admin/services/wlocop` |
+| 地图选点页 | `http://192.168.5.2/wloc-ui/` |
+| 描述文件重新下载 | `http://192.168.5.2/wlocop-ca.mobileconfig` |
 
 ---
 
@@ -336,9 +471,48 @@ logread | grep wlocop          # 或 cat /tmp/wlocop.log
 | 日志现象 | 含义 | 排查 |
 |---|---|---|
 | `TLS handshake error ... EOF`，无 `[patch]` | locationd 仍拒证 | 确认 iOS ≤ 27 beta5；VPN 是否已**连接**；CA 是否「完全信任」；重装 Profile 后重启 iPhone |
-| `[store] 更新坐标` 正常但 `[patch]`=0 | Safari 能通、WLOC 没走隧道 | 确认 VPN 连接且 OnDemand 命中 gs-loc |
-| 无任何 gs-loc 记录 | DNS 没劫持到本机 | `nslookup gs-loc.apple.com 192.168.5.2` 应返回 192.168.5.2；查 dnsmasq address= 是否生效 |
+| `[store] 更新坐标` 正常但 `[patch]`=0 | Safari 能通、WLOC 没走隧道 | 多半是 `local_ts` 落在 LAN 网段导致 iOS 不装 utun 路由 → 见 §五之一；再确认 VPN 连接与 OnDemand 命中 |
+| **VPN 显示已连接，但 `swanctl --list-sas` 里 CHILD_SA 始终 0 packets** | iPhone 的连接**没进隧道**（握手请求的源 IP 仍是 LAN 地址，而非隧道 IP） | §五之一：给隧道侧分配一个非 LAN 网段的 VIP |
+| 无任何 gs-loc 记录 | DNS 没劫持到 VIP | `nslookup gs-loc.apple.com 192.168.5.2` 应返回 10.7.0.1；查 dnsmasq address= 是否生效 |
 | VPN 连不上 | strongswan 未起 / 端口被挡 | `swanctl --load-all` 报错；`netstat` 查 500/4500 监听；charon 日志 `logread | grep charon` |
+
+### 隧道已通、服务端全绿，但 locationd 仍 EOF —— Safari 二分法
+
+当下面四条**同时成立**时，服务端已经没有可调的东西了，问题必在 iOS 侧：
+
+1. `swanctl --list-sas` 的 CHILD_SA **packets 非 0** 且在持续增长；
+2. wlocop 日志里握手失败的源 IP 是**隧道 IP `10.0.0.1`**（不是手机 LAN 地址）；
+3. 叶子证书 SAN 覆盖了客户端实际发来的 SNI（见下），且 `openssl verify -CAfile ca.crt leaf.crt` = OK；
+4. `nslookup gs-loc.apple.com <路由器>` 返回 `10.7.0.1`。
+
+此时用 iPhone **Safari 打开 `https://gs-loc-cn.apple.com/`**，结果二选一：
+
+| Safari 结果 | 结论 | 处理 |
+|---|---|---|
+| **能打开**（证书有效） | CA 已进入用户态信任域，只有 locationd 不认 | **iOS ≥ 27 beta6 封堵了这条 loophole**，本方案到此为止，需改为越狱注入系统 CA |
+| **报"证书不受信任"** | CA 压根没进信任域，VPN 不是瓶颈 | 去 `设置 → 通用 → 关于本机 → 证书信任设置`，把 **wlocop Root CA** 开关打开（绿色） |
+
+> 「证书信任设置」开关只存在于 iOS ≥ 10.3。装了描述文件 ≠ 已信任，
+> **这一步漏做是最常见的失败原因**，且现象与"iOS 被封堵"完全一样。
+
+### 关于 locationd 实际请求的域名
+
+服务端埋点（`tls.Config.GetConfigForClient`）实测：
+
+```
+[tls] ClientHello from=10.0.0.1:58538 SNI="gs-loc-cn.apple.com" versions=[56026 772 771 770 769] alpn=[h2 http/1.1]
+```
+
+两点注意：
+
+- **SNI 是 `gs-loc-cn.apple.com`**（国行设备），不是 `gs-loc.apple.com`。
+  叶子证书 SAN 必须同时含两个域名，否则 iOS 不发 alert、直接握手中断，服务端只看到 `EOF`。
+- `versions` 首位那个"随机数"（56026 / 39578 / 43690 / 60138 …）是 **GREASE** 保留值
+  （0xDADA / 0x9A9A / 0xAAAA / 0xEAEA …），后面四位才是 TLS1.3(772) / 1.2(771) / 1.1(770) / 1.0(769)。
+  **这是标准 iOS ClientHello，不要误判成版本协商失败去"修"。**
+
+> 路由器上通常没有 `tcpdump` 且无 opkg 源，服务端埋点比抓包可行得多。
+> 埋点代码在 `wlocop/main.go` 的 `tlsCfg`。
 
 ---
 

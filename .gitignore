@@ -5,10 +5,12 @@
 /wlocop/wlocop_arm64
 /wlocop/wlocop_arm.exe
 /wlocop/wlocop_arm64.exe
+/wlocop/wlocop_win.exe
 
 # 临时探查/生成脚本
 _*.py
 _ci_ref/
+/tools/
 
 # OS / 编辑器
 .DS_Store

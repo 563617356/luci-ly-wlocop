@@ -131,6 +131,37 @@ wlocop clear                   # 停用改写并删除持久化文件
 
 ---
 
+## HTTP 接口
+
+`gs-loc.apple.com/wloc-settings/save`（需经本机代理访问）：
+
+### `?action=save`
+
+| 参数 | 说明 | 缺省 |
+|---|---|---|
+| `lat` / `lon` | 经纬度，**必填** | — |
+| `accuracy` 或 `acc` | 水平精度（米） | 4 |
+| `altitude` | 海拔（米，**可为负**） | 480 |
+| `vertical_accuracy` 或 `vacc` | 垂直精度（米） | 10 |
+
+省略后三个时沿用默认值，旧版只传 `lat`/`lon`/`acc` 的调用照常工作。
+范围校验：海拔 ±10000000，精度 0–100000，越界返回 `{"success":false,"error":...}`。
+
+### `?action=query`
+
+```json
+{"success":true,"latitude":31.2304,"longitude":121.4737,
+ "accuracy":4,"altitude":480,"vertical_accuracy":10}
+```
+
+未启用时返回 `{"success":false}`。
+
+### `?action=clear`
+
+停用改写并删除 `settings.json`，返回 `{"success":true}`。
+
+---
+
 ## 真机联调记录（ImmortalWrt 25 aarch64 / IPQ60xx）
 
 实测环境：`ImmortalWrt 25.12-SNAPSHOT`，`aarch64_cortex-a53`（qualcommax/ipq60xx），LAN `192.168.5.2`。

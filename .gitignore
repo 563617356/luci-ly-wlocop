@@ -7,10 +7,22 @@
 /wlocop/wlocop_arm64.exe
 /wlocop/wlocop_win.exe
 
+# 上面是历史文件名（Makefile 产出）。这里再用通配兜住任何新命名的
+# 编译产物——之前 wlocop_arm64_new 就因为不在列表里被 git add -A 带进库，
+# 白白多提交 5.7 MB 二进制。
+/wlocop/wlocop_*
+/wlocop/wlocop.exe
+/wlocop/wlocop_arm
+/wlocop/wlocop_arm64
+/wlocop/wlocop_win.exe
+
 # 临时探查/生成脚本
 _*.py
 _ci_ref/
 /tools/
+
+# 本地参考资料，不入库（体积大且与本仓库无关）
+/docs/
 
 # OS / 编辑器
 .DS_Store

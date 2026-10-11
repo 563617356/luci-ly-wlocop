@@ -13,7 +13,11 @@ function parseCoord(raw) {
 		var o = JSON.parse(raw);
 		if (o && typeof o === 'object') return o;
 	} catch (e) {}
-	return { latitude: 0, longitude: 0, accuracy: 25, enabled: false };
+	// 兜底默认值与上游 OpenHRTT/wloc 的 AppWLocLockParameters 一致：
+	// 水平 4、垂直 10、海拔 480。altitude 缺省给 480 而不是 0——
+	// 0 是"海拔为零"的合法值，不能拿来当默认值。
+	return { latitude: 0, longitude: 0, accuracy: 4,
+		altitude: 480, vertical_accuracy: 10, enabled: false };
 }
 
 // fs.exec 的返回值在不同 LuCI 版本里可能是字符串或 {code,stdout},
@@ -153,9 +157,14 @@ return view.extend({
 		var statusPanel = panel(_('运行状态'), statusNodes);
 
 		// ---------- 3) 虚拟坐标 ----------
+		// 默认值与上游 OpenHRTT/wloc 的 AppWLocLockParameters 一致：
+		// 水平 4、垂直 10、海拔 480。旧版本只有"精度 25"一个概念，
+		// 现按 Apple WLOC 的字段拆成水平/垂直两个。
 		var lat = E('input', { 'class': 'cbi-input-text', 'value': String(coord.latitude != null ? coord.latitude : '') });
 		var lon = E('input', { 'class': 'cbi-input-text', 'value': String(coord.longitude != null ? coord.longitude : '') });
-		var acc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.accuracy != null ? coord.accuracy : 25) });
+		var hacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.accuracy != null ? coord.accuracy : 4) });
+		var alt = E('input', { 'class': 'cbi-input-text', 'value': String(coord.altitude != null ? coord.altitude : 480) });
+		var vacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.vertical_accuracy != null ? coord.vertical_accuracy : 10) });
 		var coordMsg = E('span', {}, [ '' ]);
 
 		function withMsg(promise) {
@@ -167,8 +176,39 @@ return view.extend({
 			});
 		}
 
+		/*
+		 * 保存前先在浏览器侧校验，省掉一次无谓的服务端往返。
+		 * 海拔可为负（低于海平面），所以不能用 `> 0` 判空。
+		 */
+		function numOk(v) {
+			return v != null && v.trim() !== '' && isFinite(Number(v));
+		}
+
 		function saveCoord() {
-			return withMsg(fs.exec('/usr/bin/wlocop', ['set', '-lat', lat.value, '-lon', lon.value, '-acc', acc.value]));
+			if (!numOk(lat.value) || !numOk(lon.value)) {
+				coordMsg.textContent = _('经纬度必须是有效数字');
+				return Promise.resolve();
+			}
+			if (!numOk(alt.value)) {
+				coordMsg.textContent = _('海拔必须是有效数字，可为负数');
+				return Promise.resolve();
+			}
+			if (!numOk(hacc.value) || Number(hacc.value) < 0) {
+				coordMsg.textContent = _('水平精度必须是非负整数（米）');
+				return Promise.resolve();
+			}
+			if (!numOk(vacc.value) || Number(vacc.value) < 0) {
+				coordMsg.textContent = _('垂直精度必须是非负整数（米）');
+				return Promise.resolve();
+			}
+			return withMsg(fs.exec('/usr/bin/wlocop', [
+				'set',
+				'-lat', lat.value,
+				'-lon', lon.value,
+				'-acc', hacc.value,
+				'-altitude', alt.value,
+				'-vacc', vacc.value
+			]));
 		}
 
 		function clearCoord() {
@@ -177,10 +217,12 @@ return view.extend({
 			});
 		}
 
+		// 快捷预设带上各城市的典型海拔与精度，让"点一下就有合理值"。
+		// 海拔取城市中心大致高程；水平/垂直精度用上游默认值 4 / 10。
 		var presets = [
-			[ _('北京天安门'), 39.9087, 116.3975 ],
-			[ _('上海人民广场'), 31.2304, 121.4737 ],
-			[ _('广州塔'), 23.1065, 113.3245 ]
+			[ _('北京天安门'), 39.9087, 116.3975, 44 ],
+			[ _('上海人民广场'), 31.2304, 121.4737, 8 ],
+			[ _('广州塔'), 23.1065, 113.3245, 108 ]
 		];
 		var presetRow = E('div', { 'class': 'btn-group' }, presets.map(function (p) {
 			return E('button', {
@@ -188,7 +230,9 @@ return view.extend({
 				'click': function () {
 					lat.value = p[1];
 					lon.value = p[2];
-					acc.value = 25;
+					alt.value = p[3];
+					hacc.value = 4;
+					vacc.value = 10;
 				}
 			}, [ p[0] ]);
 		}));
@@ -197,14 +241,16 @@ return view.extend({
 			kvRow(_('当前状态'), label(coord.enabled, '已启用', '未启用')),
 			kvRow(_('纬度'), lat),
 			kvRow(_('经度'), lon),
-			kvRow(_('精度 (米)'), acc),
+			kvRow(_('水平精度 (米)'), hacc),
+			kvRow(_('海拔 (米，可为负)'), alt),
+			kvRow(_('垂直精度 (米)'), vacc),
 			kvRow(_('快捷预设'), presetRow),
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': saveCoord }, [ _('保存坐标') ]), ' ',
 				E('button', { 'class': 'cbi-button cbi-button-remove', 'click': clearCoord }, [ _('清除（停用定位）') ]), ' ',
 				coordMsg
 			])
-		], _('坐标请设在与你真实位置明显不同的地方, 否则验证时看不出变化'));
+		], _('坐标请设在与你真实位置明显不同的地方, 否则验证时看不出变化。'));
 
 		// ---------- 4) 描述文件 / iOS 侧 ----------
 		var profileMsg = E('span', {}, [ '' ]);

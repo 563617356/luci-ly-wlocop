@@ -20,7 +20,27 @@ wlocop ──真实请求转发──> 真·gs-loc.apple.com (走独立上游 DN
 
 只动 `gs-loc.apple.com` / `gs-loc-cn.apple.com` 两个域名，不碰手机其它 HTTPS 流量（精准单域名劫持）。
 
-**WLOC 响应结构**：protobuf 顶层 field 1=纬度、field 2=经度、field 3=精度，均为 `round(坐标 × 1e8)` 的 varint。改写即解析这些字段、用新坐标重编码、其余字段原样透传。该逻辑提取自原 wloc 的 `dist/wloc.js`（压缩版逆向），见 `wloc_patch.js`（无依赖、已测试）。
+**WLOC 响应结构**：`Location` message 的字段号取自上游 `BSSIDApp.pb.swift`（权威定义）：
+
+| 字段 | 含义 | 编码 |
+|---|---|---|
+| 1 | latitude | `round(度 × 1e8)` varint |
+| 2 | longitude | `round(度 × 1e8)` varint |
+| 3 | horizontal_accuracy | 整数米，**不缩放** |
+| 4 | unknown_value4 | 不动，原样透传 |
+| 5 | altitude | 整数米，**不缩放**、可为负 |
+| 6 | vertical_accuracy | 整数米，**不缩放** |
+
+两个最容易踩的点：
+
+- **海拔是字段 5，不是 4**（4 是 `unknown_value4`）。按顺序猜字段号会写坏数据。
+- **只有经纬度乘 1e8**，精度和海拔都是整数米直接写。
+
+改写即解析这些字段、用新值重编码、**其余字段原样透传**。
+
+字段 5、6 在 Apple 原始响应里通常不存在（那正是设备没上报的东西），所以必须用 `upsertVarintField` 追加而不是 `setVarintField` 改——后者遇到字段缺失会静默什么都不做。
+
+默认值与上游 `AppWLocLockParameters` 对齐：水平精度 4 m、垂直精度 10 m、海拔 480 m。
 
 ---
 
@@ -86,6 +106,28 @@ wloc-op/
 cd wlocop
 go test ./...                 # 改写逻辑 / genca 证书链 / 选点页协议 / CLI 坐标 全部测试
 ```
+
+---
+
+## 设置虚拟定位
+
+```sh
+# 完整参数（推荐）
+wlocop set --lat=39.9042 --lon=116.4074 \
+           --acc=4 --altitude=480 --vacc=10
+
+# 只给经纬度，其余走默认值（水平 4 / 垂直 10 / 海拔 480）
+wlocop set --lat=39.9042 --lon=116.4074
+
+# 低于海平面的负海拔是合法的
+wlocop set --lat=-33.8688 --lon=151.2093 --altitude=-58 --acc=5 --vacc=8
+
+wlocop get                     # 看当前生效值
+wlocop clear                   # 停用改写并删除持久化文件
+```
+
+写入的落地文件是 `/etc/wlocop/settings.json`，LuCI 界面与选点页
+（`/wloc-ui/`）改的都是这一份。
 
 ---
 

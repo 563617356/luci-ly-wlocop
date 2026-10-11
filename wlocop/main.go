@@ -46,11 +46,50 @@ import (
 
 // ===================== 坐标设置 =====================
 
+// 默认值与上游 OpenHRTT/wloc 的 AppWLocLockParameters 保持一致
+// (2026-10-06 起上游把水平精度从 39 收到 4、垂直精度从 1000 收到 10)。
+const (
+	defaultHorizontalAccuracy = 4
+	defaultVerticalAccuracy   = 10
+	defaultAltitude           = 480.0
+)
+
 type settings struct {
 	Latitude  float64 `json:"latitude"`
 	Longitude float64 `json:"longitude"`
-	Accuracy  int     `json:"accuracy"`
-	Enabled   bool    `json:"enabled"` // clear 时为 false, 此时不改写 WLOC
+	Accuracy  int     `json:"accuracy"` // 水平精度 (m)
+	// 海拔 (m)，可为负，也可能就是 0（海平面）。所以用指针区分
+	// 「旧文件没有这个字段」与「用户明确要 0」——用 == 0 判默认值
+	// 会把海平面高度的合法设置悄悄改回 480。
+	Altitude *float64 `json:"altitude,omitempty"`
+	// 垂直精度 (m)。同样用指针区分「未设置」与「明确要 0」。
+	VerticalAccuracy *int `json:"vertical_accuracy,omitempty"`
+
+	Enabled bool `json:"enabled"` // clear 时为 false, 此时不改写 WLOC
+}
+
+// verticalAcc 返回实际使用的垂直精度。
+func (st settings) verticalAcc() int {
+	if st.VerticalAccuracy == nil {
+		return defaultVerticalAccuracy
+	}
+	return *st.VerticalAccuracy
+}
+
+// horizontalAcc 返回实际使用的水平精度。
+func (st settings) horizontalAcc() int {
+	if st.Accuracy <= 0 {
+		return defaultHorizontalAccuracy
+	}
+	return st.Accuracy
+}
+
+// altitudeOrDefault 返回实际使用的海拔。
+func (st settings) altitudeOrDefault() float64 {
+	if st.Altitude == nil {
+		return defaultAltitude
+	}
+	return *st.Altitude
 }
 
 type store struct {
@@ -60,15 +99,17 @@ type store struct {
 }
 
 func newStore(path string) *store {
-	s := &store{path: path, cur: settings{Accuracy: 25, Enabled: false}}
+	s := &store{path: path, cur: settings{Accuracy: defaultHorizontalAccuracy, Enabled: false}}
 	if b, err := os.ReadFile(path); err == nil {
 		var s2 settings
 		if json.Unmarshal(b, &s2) == nil {
-			if s2.Accuracy == 0 {
-				s2.Accuracy = 25
+			if s2.Accuracy <= 0 {
+				s2.Accuracy = defaultHorizontalAccuracy
 			}
 			s.cur = s2
-			log.Printf("[store] 已加载已保存坐标 lat=%v lon=%v acc=%v enabled=%v", s2.Latitude, s2.Longitude, s2.Accuracy, s2.Enabled)
+			log.Printf("[store] 已加载已保存坐标 lat=%v lon=%v hacc=%v alt=%v vacc=%v enabled=%v",
+				s2.Latitude, s2.Longitude, s2.horizontalAcc(),
+				s2.altitudeOrDefault(), s2.verticalAcc(), s2.Enabled)
 		}
 	}
 	return s
@@ -80,22 +121,35 @@ func (s *store) get() settings {
 	return s.cur
 }
 
-func (s *store) set(lat, lon float64, acc int) {
-	if acc == 0 {
-		acc = 25
+func (s *store) set(lat, lon float64, hacc int, alt float64, vacc int) {
+	if hacc <= 0 {
+		hacc = defaultHorizontalAccuracy
+	}
+	if vacc < 0 {
+		vacc = defaultVerticalAccuracy
 	}
 	s.mu.Lock()
-	s.cur = settings{Latitude: lat, Longitude: lon, Accuracy: acc, Enabled: true}
+	v := vacc
+	a := alt
+	s.cur = settings{
+		Latitude:         lat,
+		Longitude:        lon,
+		Accuracy:         hacc,
+		Altitude:         &a,
+		VerticalAccuracy: &v,
+		Enabled:          true,
+	}
 	s.mu.Unlock()
 	b, _ := json.Marshal(s.cur)
 	_ = os.WriteFile(s.path, b, 0644)
-	log.Printf("[store] 更新坐标 lat=%v lon=%v acc=%v", lat, lon, acc)
+	log.Printf("[store] 更新坐标 lat=%v lon=%v hacc=%v alt=%v vacc=%v",
+		lat, lon, hacc, alt, vacc)
 }
 
 // clear 停用改写并删除持久化文件 (下次 newStore 默认不生效)
 func (s *store) clear() {
 	s.mu.Lock()
-	s.cur = settings{Accuracy: 25, Enabled: false}
+	s.cur = settings{Accuracy: defaultHorizontalAccuracy, Enabled: false}
 	s.mu.Unlock()
 	_ = os.Remove(s.path)
 	log.Printf("[store] 已清除坐标")
@@ -110,7 +164,11 @@ func readVarint(b []byte, pos int) (uint64, int, error) {
 	for pos < len(b) {
 		i := uint64(b[pos])
 		pos++
-		if n < 56 {
+		// uint64 共 64 位 = 10 字节 varint（ceil(64/7)=10）。
+		// 原来的 `if n < 56` 会把第 9、10 字节直接丢掉，于是
+		// int64 负数的补码高位丢失——负海拔 -50 读回来变成
+		// 72057594037927886（= 2^56-50）。上限只该防溢出，不该截断。
+		if n < 64 {
 			a += (i & 0x7f) * r
 		}
 		if i&0x80 == 0 {
@@ -242,6 +300,48 @@ func setVarintField(fields []pfield, no int, v uint64) []pfield {
 	return fields
 }
 
+// upsertVarintField 把 no 号 wt==0 字段设为 v；**字段不存在则追加**。
+//
+// 为什么必须有这个：setVarintField 只改已存在的字段，而 Apple 的
+// /clls/wloc 响应里 altitude(5) 与 vertical_accuracy(6) 通常根本不存在
+// —— 那正是设备没上报的东西。用 setVarintField 写它们等于什么都没做，
+// 而且不报错，最难发现。
+//
+// 追加时按字段号升序插入。protobuf 不要求有序，但保持有序让
+// 输出与上游 SwiftProtobuf 一致，便于逐字节比对调试。
+func upsertVarintField(fields []pfield, no int, v uint64) []pfield {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 0 {
+			fields[i].content = writeVarint(v)
+			fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+			return fields
+		}
+	}
+	// 该号段不存在（同号不同 wire type 也要避开），构造新字段插入
+	tag := writeVarint(uint64(no)<<3 | 0)
+	content := writeVarint(v)
+	nf := pfield{
+		no:      no,
+		wt:      0,
+		tag:     tag,
+		content: content,
+		raw:     append(append([]byte{}, tag...), content...),
+	}
+	// 找第一个字段号大于 no 的位置
+	pos := len(fields)
+	for i := range fields {
+		if fields[i].no > no {
+			pos = i
+			break
+		}
+	}
+	out := make([]pfield, 0, len(fields)+1)
+	out = append(out, fields[:pos]...)
+	out = append(out, nf)
+	out = append(out, fields[pos:]...)
+	return out
+}
+
 // innerData 从 wt==2 字段的 content 中剥出内层 message 字节 (跳过长度前缀)。
 func innerData(content []byte) ([]byte, error) {
 	ln, dp, err := readVarint(content, 0)
@@ -274,9 +374,21 @@ func wrapEnvelope(p []byte) []byte {
 	return append(out, p...)
 }
 
-// rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的 lat/lon/acc。
+// rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的定位参数。
 // 返回 (改写后 protobuf, 是否改动, 错误)。
-func rewriteWLoc(pb []byte, lat, lon float64, acc int) ([]byte, bool, error) {
+//
+// Location 的字段号取自上游 OpenHRTT/wloc 的 BSSIDApp.pb.swift（权威定义）：
+//
+//	1 latitude             int64  round(deg * 1e8)
+//	2 longitude            int64  round(deg * 1e8)
+//	3 horizontal_accuracy  int64  米
+//	4 unknown_value4       int64  上游固定写 3
+//	5 altitude             int64  round(米)，注意**不乘缩放因子**
+//	6 vertical_accuracy    int64  米
+//
+// 海拔是整数米、不乘 1e8——这是最容易搞错的地方（经纬度才乘）。
+// 4 号位是 unknown_value4 而非 altitude，别按顺序猜字段号。
+func rewriteWLoc(pb []byte, lat, lon float64, hacc int, alt float64, vacc int) ([]byte, bool, error) {
 	fields, err := parseFields(pb)
 	if err != nil {
 		return nil, false, err
@@ -308,9 +420,22 @@ func rewriteWLoc(pb []byte, lat, lon float64, acc int) ([]byte, bool, error) {
 			if err != nil {
 				return nil, false, err
 			}
-			locf = setVarintField(locf, 1, uint64(math.Round(lat*1e8))) // latitude
-			locf = setVarintField(locf, 2, uint64(math.Round(lon*1e8))) // longitude
-			locf = setVarintField(locf, 3, uint64(acc))                 // horizontal_accuracy
+			// 经纬度：度 * 1e8
+			locf = upsertVarintField(locf, 1, uint64(int64(math.Round(lat*1e8)))) // latitude
+			locf = upsertVarintField(locf, 2, uint64(int64(math.Round(lon*1e8)))) // longitude
+			// 水平精度：整数米
+			locf = upsertVarintField(locf, 3, uint64(hacc)) // horizontal_accuracy
+			// 垂直精度：整数米
+			locf = upsertVarintField(locf, 6, uint64(vacc)) // vertical_accuracy
+			// 海拔：整数米，不缩放。负海拔（below sea level）用
+			// int64 的补码交给 varint 编码，与 protobuf 的 int64 语义一致。
+			locf = upsertVarintField(locf, 5, uint64(int64(math.Round(alt)))) // altitude
+
+			// 刻意**不**动字段 4（unknown_value4）。上游 Swift 那边写 3，
+			// 但它是整段构造 Location、不存在"透传"问题；我们是改写
+			// Apple 自己的响应，原则是"只动要改的字段，其余原样保留"。
+			// 覆盖它会破坏响应里其它未知的定位语义。
+
 			newLoc := serializeFields(locf)
 			wdf[j].content = append(append([]byte{}, writeVarint(uint64(len(newLoc)))...), newLoc...)
 			wdf[j].raw = append(append([]byte{}, wdf[j].tag...), wdf[j].content...)
@@ -329,7 +454,7 @@ func rewriteWLoc(pb []byte, lat, lon float64, acc int) ([]byte, bool, error) {
 // patchWloc 改写 WLOC 响应坐标。
 // Apple 的 /clls/wloc 响应是 gzip 压缩的 (Content-Encoding: gzip), 且可能带信封,
 // 内部自动 gunzip → 剥/包信封 → 改写嵌套坐标 → 重新 gzip。
-func patchWloc(body []byte, lat, lon float64, acc int) ([]byte, bool, error) {
+func patchWloc(body []byte, lat, lon float64, hacc int, alt float64, vacc int) ([]byte, bool, error) {
 	wasGzip := false
 	data := body
 	if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
@@ -342,7 +467,7 @@ func patchWloc(body []byte, lat, lon float64, acc int) ([]byte, bool, error) {
 	}
 
 	inner, hadEnv := stripEnvelope(data)
-	pb, changed, err := rewriteWLoc(inner, lat, lon, acc)
+	pb, changed, err := rewriteWLoc(inner, lat, lon, hacc, alt, vacc)
 	if err != nil {
 		return nil, false, err
 	}
@@ -574,8 +699,11 @@ func newHandler(st *store, up *http.Client) http.Handler {
 		if strings.Contains(r.URL.Path, "/clls/wloc") {
 			s := st.get()
 			if s.Enabled {
-				if patched, changed, err := patchWloc(body, s.Latitude, s.Longitude, s.Accuracy); err == nil && changed {
-					log.Printf("[patch] 已改写 WLOC 坐标 -> lat=%v lon=%v", s.Latitude, s.Longitude)
+				if patched, changed, err := patchWloc(body, s.Latitude, s.Longitude,
+					s.horizontalAcc(), s.altitudeOrDefault(), s.verticalAcc()); err == nil && changed {
+					log.Printf("[patch] 已改写 WLOC 定位 -> lat=%v lon=%v hacc=%d alt=%v vacc=%d",
+						s.Latitude, s.Longitude, s.horizontalAcc(),
+						s.altitudeOrDefault(), s.verticalAcc())
 					body = patched
 				} else if err != nil {
 					log.Printf("[patch] 改写失败: %v", err)
@@ -615,7 +743,14 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 	case "query":
 		s := st.get()
 		if s.Enabled {
-			writeJSON(w, map[string]any{"success": true, "latitude": s.Latitude, "longitude": s.Longitude, "accuracy": s.Accuracy})
+			writeJSON(w, map[string]any{
+				"success":           true,
+				"latitude":          s.Latitude,
+				"longitude":         s.Longitude,
+				"accuracy":          s.horizontalAcc(),
+				"altitude":          s.altitudeOrDefault(),
+				"vertical_accuracy": s.verticalAcc(),
+			})
 		} else {
 			writeJSON(w, map[string]any{"success": false})
 		}
@@ -625,18 +760,45 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 	default: // save
 		lat := parseFloat(q.Get("lat"))
 		lon := parseFloat(q.Get("lon"))
-		acc := parseInt(q.Get("accuracy"))
-		if acc == nil {
-			acc = parseInt(q.Get("acc")) // 原前端用 acc 作精度别名
+		hacc := parseInt(q.Get("accuracy"))
+		if hacc == nil {
+			hacc = parseInt(q.Get("acc")) // 原前端用 acc 作精度别名
+		}
+		alt := parseFloat(q.Get("altitude"))
+		vacc := parseInt(q.Get("vertical_accuracy"))
+		if vacc == nil {
+			vacc = parseInt(q.Get("vacc")) // 短别名
 		}
 		if lat == nil || lon == nil {
 			writeJSON(w, map[string]any{"success": false, "error": "missing lat/lon"})
 			return
 		}
-		if acc == nil {
-			acc = intPtr(25)
+		if hacc == nil {
+			hacc = intPtr(defaultHorizontalAccuracy)
 		}
-		st.set(*lat, *lon, *acc)
+		if alt == nil {
+			alt = float64Ptr(defaultAltitude)
+		}
+		// 负海拔合法（低于海平面），只拒 NaN/Inf —— parseFloat 已经滤掉了。
+		if *alt > 1e7 || *alt < -1e7 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "altitude out of range (-10000000..10000000)"})
+			return
+		}
+		if vacc == nil {
+			vacc = intPtr(defaultVerticalAccuracy)
+		}
+		if *vacc < 0 || *vacc > 100000 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "vertical_accuracy out of range (0..100000)"})
+			return
+		}
+		if *hacc < 0 || *hacc > 100000 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "accuracy out of range (0..100000)"})
+			return
+		}
+		st.set(*lat, *lon, *hacc, *alt, *vacc)
 		writeJSON(w, map[string]any{"success": true})
 	}
 }
@@ -657,15 +819,37 @@ func startAdminAPI(adminListen, adminToken string, st *store) {
 		q := r.URL.Query()
 		lat := parseFloat(q.Get("lat"))
 		lon := parseFloat(q.Get("lon"))
-		acc := parseInt(q.Get("accuracy"))
+		hacc := parseInt(q.Get("accuracy"))
+		if hacc == nil {
+			hacc = parseInt(q.Get("acc"))
+		}
+		alt := parseFloat(q.Get("altitude"))
+		vacc := parseInt(q.Get("vertical_accuracy"))
+		if vacc == nil {
+			vacc = parseInt(q.Get("vacc"))
+		}
 		if lat == nil || lon == nil {
 			http.Error(w, "missing lat/lon", 400)
 			return
 		}
-		if acc == nil {
-			acc = intPtr(25)
+		if hacc == nil {
+			hacc = intPtr(defaultHorizontalAccuracy)
 		}
-		st.set(*lat, *lon, *acc)
+		if alt == nil {
+			alt = float64Ptr(defaultAltitude)
+		}
+		if *alt > 1e7 || *alt < -1e7 {
+			http.Error(w, "altitude out of range", 400)
+			return
+		}
+		if vacc == nil {
+			vacc = intPtr(defaultVerticalAccuracy)
+		}
+		if *vacc < 0 || *vacc > 100000 {
+			http.Error(w, "vertical_accuracy out of range", 400)
+			return
+		}
+		st.set(*lat, *lon, *hacc, *alt, *vacc)
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -699,14 +883,26 @@ func runSetCli() {
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
 	lat := fs.Float64("lat", 0, "纬度")
 	lon := fs.Float64("lon", 0, "经度")
-	acc := fs.Int("acc", 25, "精度(米)")
+	hacc := fs.Int("acc", defaultHorizontalAccuracy, "水平精度(米)")
+	alt := fs.Float64("altitude", defaultAltitude, "海拔(米，可为负)")
+	vacc := fs.Int("vacc", defaultVerticalAccuracy, "垂直精度(米)")
 	path := fs.String("settings", "/etc/wlocop/settings.json", "坐标文件路径")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		log.Fatalf("解析参数失败: %v", err)
 	}
+	if *alt > 1e7 || *alt < -1e7 {
+		log.Fatalf("海拔超出范围 (-10000000..10000000): %v", *alt)
+	}
+	if *vacc < 0 || *vacc > 100000 {
+		log.Fatalf("垂直精度超出范围 (0..100000): %v", *vacc)
+	}
+	if *hacc < 0 || *hacc > 100000 {
+		log.Fatalf("水平精度超出范围 (0..100000): %v", *hacc)
+	}
 	s := newStore(*path)
-	s.set(*lat, *lon, *acc)
-	fmt.Printf("ok lat=%v lon=%v acc=%v\n", *lat, *lon, *acc)
+	s.set(*lat, *lon, *hacc, *alt, *vacc)
+	fmt.Printf("ok lat=%v lon=%v hacc=%v alt=%v vacc=%v\n",
+		*lat, *lon, *hacc, *alt, *vacc)
 }
 
 func runClearCli() {
@@ -1353,6 +1549,8 @@ func parseInt(s string) *int {
 }
 
 func intPtr(i int) *int { return &i }
+
+func float64Ptr(f float64) *float64 { return &f }
 
 func checkToken(r *http.Request, token string) bool {
 	if token == "" {

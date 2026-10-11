@@ -113,7 +113,7 @@ func TestPatchWloc(t *testing.T) {
 	pb := makeAppleWLocBytes(wd)
 	orig := wrapEnvelope(pb) // 带信封
 
-	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25) // 北京
+	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25, 480, 10) // 北京
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,14 +141,14 @@ func TestPatchWloc(t *testing.T) {
 	}
 
 	// 反向改写回上海
-	back, _, _ := patchWloc(patched, 31.2304, 121.4737, 25)
+	back, _, _ := patchWloc(patched, 31.2304, 121.4737, 25, 480, 10)
 	latB, lonB, _, _, okB := inspectLoc(back)
 	if !okB || math.Abs(float64(latB)/1e8-31.2304) > 1e-7 || math.Abs(float64(lonB)/1e8-121.4737) > 1e-7 {
 		t.Fatal("反向改写不一致")
 	}
 
 	// 裸 protobuf (无信封) 也应能改写
-	bare, changed2, err2 := patchWloc(pb, 23.1065, 113.3245, 25) // 广州
+	bare, changed2, err2 := patchWloc(pb, 23.1065, 113.3245, 25, 480, 10) // 广州
 	if err2 != nil || !changed2 {
 		t.Fatalf("裸 protobuf 改写失败: err=%v changed=%v", err2, changed2)
 	}
@@ -174,7 +174,7 @@ func TestPatchWlocGzip(t *testing.T) {
 		t.Fatal("gzipData 未产出合法 gzip 头")
 	}
 
-	patched, changed, err := patchWloc(gz, 39.9042, 116.4074, 25) // 北京
+	patched, changed, err := patchWloc(gz, 39.9042, 116.4074, 25, 480, 10) // 北京
 	if err != nil {
 		t.Fatal(err)
 	}

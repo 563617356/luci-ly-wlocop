@@ -1,0 +1,30 @@
+# ===================== 换行符 =====================
+#
+# 路由器上跑的脚本必须是 LF。CRLF 会让内核在解析 #! 行时把 \r
+# 当成解释器名的一部分，直接报 "bad interpreter: /bin/sh^M"。
+# 本仓库在 Windows 上开发，不加这一份迟早出问题。
+
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.go   text eol=lf
+*.html text eol=lf
+*.js   text eol=lf
+*.json text eol=lf
+*.md   text eol=lf
+
+# init.d / uci-defaults 下的东西直接当脚本看，一眼看出换行有没有搞错
+/etc/init.d/*   text eol=lf
+openwrt/wlocop/files/** text eol=lf
+
+# 二进制，不做换行转换
+*.apk  binary
+*.ipk  binary
+*.gz   binary
+*.zip  binary
+*.png  binary
+*.jpg  binary
+*.mobileconfig text eol=lf
+
+# Makefile 用 tab，eol 必须是 lf，否则 make 报 "missing separator"
+Makefile text eol=lf

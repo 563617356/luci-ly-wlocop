@@ -308,6 +308,12 @@ return view.extend({
 			])
 		], _('仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写 WLOC 坐标” 即表示成功'));
 
-		return [ m, statusPanel, coordPanel, profilePanel, logPanel ];
+		// form.Map 是 LuCI 的类实例, 不是 DOM 节点 —— 必须先 render() 拿到
+		// 真正的 mapEl 才能返回。直接 return m 的话, DOM.content() 会把它
+		// String() 成 "[Anonymous22Class] { ... }" 的类源码显示在页面上,
+		// 而且 UCI 表单压根没渲染出来（Save & Apply 也就成了空操作）。
+		return m.render().then(function (mapEl) {
+			return [ mapEl, statusPanel, coordPanel, profilePanel, logPanel ];
+		});
 	}
 });

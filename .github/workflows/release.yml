@@ -287,6 +287,19 @@ jobs:
           done
 
           (cd releases && sha256sum *.ipk *.apk 2>/dev/null > sha256sums.txt || true)
+
+          # GitHub 拒收 0 字节的 Release 资产
+          #   size must be greater than or equal to 1
+          # _apk_failure.md 在 apk 构建成功时是空文件, 而 files: releases/*
+          # 会把它一起上传, 导致「apk 成功 → Release 步骤反而失败」。
+          # 必须在收集阶段就删掉空的, 不能留给上传阶段判断。
+          if [ ! -s releases/_apk_failure.md ]; then
+            rm -f releases/_apk_failure.md
+          fi
+
+          # 兜底: 任何 0 字节文件都不该进 assets
+          find releases -maxdepth 1 -type f -empty -delete
+
           ls -lh releases
 
       - name: Build final release notes

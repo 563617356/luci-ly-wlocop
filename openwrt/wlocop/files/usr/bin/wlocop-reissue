@@ -21,6 +21,23 @@ if [ -z "$VPN_SERVER" ]; then
 fi
 [ -n "$VPN_SERVER" ] || VPN_SERVER="192.168.5.2"
 
+# 同步 swanctl.conf 中的 id/dns 到当前 VPN_SERVER。
+# 改 LAN IP 后这两行必须跟随, 否则 IKE 身份与证书 SAN 不匹配 / VPN 客户端 DNS 指错网关。
+# profile 与 ca 两种模式都会调用本函数, 实现「改 IP 一键同步」, 无需再 SSH 手改。
+sync_swanctl_ip() {
+	local f=/etc/swanctl/swanctl.conf
+	[ -f "$f" ] || return 0
+	cp -f "$f" "$f.bak.$(date +%s)" 2>/dev/null || true
+	# 仅替换 IP 形态的 id 行(id = wlocop 等非 IP 值不受影响)
+	sed -i "s/\(id = \)[0-9][0-9.]*$/\1$VPN_SERVER/" "$f"
+	# pools 段内唯一的 dns 行
+	sed -i "s/\(dns = \).*/\1$VPN_SERVER/" "$f"
+	if [ -x /usr/sbin/swanctl ]; then
+		/usr/sbin/swanctl --load-all >/dev/null 2>&1 || true
+	fi
+	echo "OK: 已同步 swanctl.conf id/dns -> $VPN_SERVER"
+}
+
 CERT_DIR=/etc/wlocop
 X509CA=/etc/swanctl/x509ca
 X509=/etc/swanctl/x509
@@ -29,6 +46,7 @@ PRIV=/etc/swanctl/private
 case "$MODE" in
 profile)
 	/usr/bin/wlocop genca -reuse -out "$CERT_DIR" -www /www -server "$VPN_SERVER"
+	sync_swanctl_ip
 	echo "OK: 已重新生成描述文件 (复用现有证书), server=$VPN_SERVER"
 	;;
 
@@ -46,6 +64,7 @@ ca)
 			/usr/sbin/swanctl --load-all
 		fi
 	fi
+	sync_swanctl_ip
 
 	# wlocop 自身托管的 TLS 也用同一份叶子证书
 	if [ -x /etc/init.d/wlocop ]; then

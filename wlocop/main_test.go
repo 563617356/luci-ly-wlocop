@@ -211,15 +211,19 @@ func TestPatchWlocGzip(t *testing.T) {
 }
 
 // TestPatchWlocScanEnvelope03 复现并验证 locationd "附近 WiFi/BLE 扫描" 响应的修复:
-// 该类 /clls/wloc 响应带 0x03 信封 (8 字节前缀 00 01 00 00 00 03 00 00 + 4 字节), protobuf 从第 12 字节起。
-// 旧逻辑 stripEnvelope 仅识别 0x01 变体, 导致从偏移 0 解析帧头 -> "invalid protobuf field 0 at 0"。
-// 修复后: 识别 0x03 信封, 跳过帧头; 因无 WifiDevice 而透传 (changed=false), 不报错、保留前缀。
+// 该类 /clls/wloc 响应带 0x03 信封 (8 字节前缀 00 01 00 00 00 03 00 00 + 2 字节大端长度),
+// 结构与 0x01 完全相同, 仅变体位不同; protobuf 从第 10 字节起。
+// 旧逻辑 stripEnvelope 仅识别 0x01 变体, 且曾误判 0x03 为 12 字节前缀 + 4 字节长度,
+// 导致从偏移 0 解析帧头 -> "invalid protobuf field 0 at 0", 或把长度写错偏移使 iOS 拒收。
+// 修复后: 识别 0x03 信封 (2 字节长度), 正确剥离; 因无 WifiDevice 而透传 (changed=false),
+// 不报错、原样保留前缀与长度。
 func TestPatchWlocScanEnvelope03(t *testing.T) {
 	// 内层 protobuf: field1(wt2)=MAC 字符串, 无 WifiDevice
 	macStr := []byte("0:16:78:a:e9:f0")
 	inner := append(append(writeVarint(1<<3|2), writeVarint(uint64(len(macStr)))...), macStr...)
-	// 0x03 信封: 8 字节前缀 + 4 字节 (原样保留) + 内层
-	envPrefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x56, 0xdd, 0x12, 0x34}
+	// 0x03 信封: 8 字节前缀 + 2 字节大端长度 (len(inner)) + 内层
+	envPrefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00}
+	envPrefix = append(envPrefix, byte(len(inner)>>8), byte(len(inner)&0xff))
 	orig := append(append([]byte{}, envPrefix...), inner...)
 
 	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25, 480, 10)
@@ -229,7 +233,7 @@ func TestPatchWlocScanEnvelope03(t *testing.T) {
 	if changed {
 		t.Fatal("0x03 信封扫描响应不应改写坐标")
 	}
-	// 必须原样透传且保留 0x03 前缀 (前 12 字节不变)
+	// 必须原样透传且保留 0x03 前缀 + 长度 (整体不变)
 	if string(patched) != string(orig) {
 		t.Fatal("0x03 信封响应应原样透传")
 	}
@@ -588,5 +592,96 @@ func TestSelectPageProtocol(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 301 || resp.Header.Get("Location") != "/wloc-ui/" {
 		t.Fatalf("/wloc-ui 应 301 -> /wloc-ui/, 实得 %d loc=%s", resp.StatusCode, resp.Header.Get("Location"))
+	}
+}
+
+// TestRewriteWLocField22 复现并验证「真实 AP 坐标数据库响应」的修复:
+// Apple 的 /clls/wloc 返回两种定位容器, 都含真实经纬度, iOS 都拿来做三角定位:
+//   - field 2  = WifiDevice, 内部 field 2 = Location   (旧版只处理这个)
+//   - field 22 = AP 记录,    内部 field 5 = Location   (旧版漏掉 => 真实坐标透传泄漏)
+// 修复后两种都必须改写, 且采用平移策略 (质心移到假坐标), 保留 AP 相对几何。
+func TestRewriteWLocField22(t *testing.T) {
+	mkAP := func(lat, lon int64) []byte {
+		loc := makeLocationBytes(lat, lon, 25) // field1/2/3/4
+		var ap []byte
+		ap = append(ap, writeVarint(uint64(5)<<3|2)...) // field5 = Location
+		ap = append(ap, writeVarint(uint64(len(loc)))...)
+		ap = append(ap, loc...)
+		ap = append(ap, writeVarint(uint64(1)<<3|0)...) // field1 = AP 标识(不可改写)
+		ap = append(ap, writeVarint(460)...)
+		return ap
+	}
+	// 两个真实 AP: 真实质心约 (29.509362, 120.874466)
+	ap1 := mkAP(int64(math.Round(29.511890*1e8)), int64(math.Round(120.862656*1e8)))
+	ap2 := mkAP(int64(math.Round(29.506834*1e8)), int64(math.Round(120.886276*1e8)))
+	var pb []byte
+	for _, ap := range [][]byte{ap1, ap2} {
+		pb = append(pb, writeVarint(uint64(22)<<3|2)...) // field22 = AP 记录 (repeated)
+		pb = append(pb, writeVarint(uint64(len(ap)))...)
+		pb = append(pb, ap...)
+	}
+
+	out, changed, err := rewriteWLoc(pb, 31.2304, 121.4737, 4, 8, 10) // 上海
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("field22 响应应被改写 (changed=true)")
+	}
+
+	fields, err := parseFields(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lats, lons []int64
+	for _, f := range fields {
+		if f.no != 22 || f.wt != 2 {
+			continue
+		}
+		inner, err := innerData(f.content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cf, err := parseFields(inner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// AP 标识 field1=460 必须原样保留 (不动非定位字段)
+		v1, ok1 := findVarint(cf, 1)
+		if !ok1 || v1 != 460 {
+			t.Fatalf("AP field1 标识被改/丢失: got %d", v1)
+		}
+		locMsg, ok := findFieldMsg(cf, 5)
+		if !ok {
+			t.Fatal("AP 缺少 field5 Location")
+		}
+		lf, err := parseFields(locMsg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		vLat, ok2 := findVarint(lf, 1)
+		vLon, ok3 := findVarint(lf, 2)
+		if !ok2 || !ok3 {
+			t.Fatal("Location 缺 lat/lon")
+		}
+		lats = append(lats, int64(vLat))
+		lons = append(lons, int64(vLon))
+	}
+	if len(lats) != 2 {
+		t.Fatalf("期望 2 个 AP, 实得 %d", len(lats))
+	}
+	// 质心必须平移到假坐标 (31.2304, 121.4737)
+	cLat := float64(lats[0]+lats[1]) / 2 / 1e8
+	cLon := float64(lons[0]+lons[1]) / 2 / 1e8
+	if math.Abs(cLat-31.2304) > 1e-6 {
+		t.Errorf("平移后质心 lat=%v, 期望 31.2304", cLat)
+	}
+	if math.Abs(cLon-121.4737) > 1e-6 {
+		t.Errorf("平移后质心 lon=%v, 期望 121.4737", cLon)
+	}
+	// 每个 AP 与质心的相对偏移应等于改写前 (相对几何保留)
+	// 改写前: ap1-realLat - centerReal = 2951189000 - 2950936200 = +252800
+	if math.Abs(float64(lats[0])-3123040000-252800) > 1 {
+		t.Errorf("AP1 相对偏移未保留: lat=%d", lats[0])
 	}
 }

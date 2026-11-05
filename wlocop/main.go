@@ -25,6 +25,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -254,6 +255,9 @@ func parseFields(b []byte) ([]pfield, error) {
 			pos = np2
 			_ = v
 		case 1:
+			if pos+8 > len(b) {
+				return nil, fmt.Errorf("fixed64 越界 at %d", pos)
+			}
 			content = b[pos : pos+8]
 			pos += 8
 		case 2:
@@ -261,9 +265,15 @@ func parseFields(b []byte) ([]pfield, error) {
 			if err != nil {
 				return nil, err
 			}
+			if np2+int(ln) > len(b) {
+				return nil, fmt.Errorf("field %d 长度 %d 超出缓冲区 at %d", no, ln, np2)
+			}
 			content = b[pos : np2+int(ln)]
 			pos = np2 + int(ln)
 		case 5:
+			if pos+4 > len(b) {
+				return nil, fmt.Errorf("fixed32 越界 at %d", pos)
+			}
 			content = b[pos : pos+4]
 			pos += 4
 		default:
@@ -400,25 +410,25 @@ func hasWifiDevice(fields []pfield) bool {
 }
 
 // stripEnvelope 去掉 Apple WLOC 响应的信封前缀, 返回 (内层数据, 被剥除的前缀)。
-// 兼容两类已观察到的信封:
-//   - 0x01 变体: 8 字节前缀(00 01 00 00 00 01 00 00) + 2 字节大端长度 → 从第 10 字节起
-//   - 0x03 变体: 8 字节前缀(00 01 00 00 00 03 00 00) + 4 字节(原样保留) → 从第 12 字节起
-//     实测 locationd 上报"附近 WiFi/BLE 扫描"的 /clls/wloc 响应即此变体; 旧逻辑不识别,
-//     导致从偏移 0 硬解析帧头首字节 -> "invalid protobuf field 0 at 0"。
-// 不匹配任何已知信封时, 自动定位 protobuf 起点 (跳过未知帧头), 保证不报错、不丢失前缀。
+//
+// 实测 0x01 / 0x03 两类信封结构完全相同, 仅前缀第 5 字节(索引 5)的变体位不同:
+//   - 0x01 变体: 前缀 = 00 01 00 00 00 01 00 00
+//   - 0x03 变体: 前缀 = 00 01 00 00 00 03 00 00
+// 二者都是: 8 字节前缀 + 2 字节大端长度 → protobuf 裸数据从第 10 字节起。
+// (曾误判 0x03 为 12 字节前缀 + 4 字节长度, 导致 0x03 响应被多剥 2 字节、
+//  回写时长度字段写错偏移, iOS 拒收整段响应, 真实 AP 坐标泄漏。)
+//
+// 不匹配任何已知信封时, 自动定位 protobuf 起点 (跳过未知帧头), 保证不报错。
 // prefix 为 nil 表示无信封 (裸 protobuf)。
 func stripEnvelope(body []byte) ([]byte, []byte) {
-	p01 := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
-	if len(body) >= 10 && bytes.Equal(body[:8], p01) {
+	// 前 5 字节固定 00 01 00 00 00; 索引 6/7 固定 00 00; 索引 5 为变体位 (01/03 都接受)。
+	if len(body) >= 10 &&
+		bytes.Equal(body[:5], []byte{0x00, 0x01, 0x00, 0x00, 0x00}) &&
+		body[6] == 0x00 && body[7] == 0x00 {
 		length := int(body[8])<<8 | int(body[9])
 		if 10+length <= len(body) {
 			return body[10 : 10+length], body[:10]
 		}
-	}
-	p03 := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00}
-	if len(body) >= 12 && bytes.Equal(body[:8], p03) {
-		// 4 字节 (offset 8-11) 原样保留在前缀, protobuf 从 12 起
-		return body[12:], body[:12]
 	}
 	// 兜底: 自动定位 protobuf 起点, 跳过任何未知帧头
 	if off := findProtobufStart(body); off > 0 {
@@ -429,13 +439,26 @@ func stripEnvelope(body []byte) ([]byte, []byte) {
 
 // wrapEnvelope 把改写后的 protobuf 拼回剥除时记录的前缀。
 // prefix 为 nil 表示当初是裸 protobuf (无信封), 直接返回 pb。
+//
+// ⚠️ 关键修复: 改写可能让 inner (protobuf) 变长 (upsertVarintField 追加了
+// 原本不存在的 altitude/vertical_accuracy 字段), 必须把信封里的长度字段回填为
+// 实际 inner 长度, 否则 iOS 按旧长度截断/拒收整个响应, 改写形同虚设。
+//
+// 0x01 / 0x03 信封长度都是 offset 8 的 2 字节 (前缀固定 8 字节, 见 stripEnvelope);
+// 仅变体位不同, 此处统一按 2 字节回填。
 func wrapEnvelope(prefix, pb []byte) []byte {
 	if prefix == nil {
 		return pb
 	}
 	out := make([]byte, 0, len(prefix)+len(pb))
 	out = append(out, prefix...)
-	return append(out, pb...)
+	out = append(out, pb...)
+	if len(out) >= 10 &&
+		bytes.Equal(out[:5], []byte{0x00, 0x01, 0x00, 0x00, 0x00}) &&
+		out[6] == 0x00 && out[7] == 0x00 {
+		binary.BigEndian.PutUint16(out[8:10], uint16(len(pb)))
+	}
+	return out
 }
 
 // rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的定位参数。
@@ -452,62 +475,161 @@ func wrapEnvelope(prefix, pb []byte) []byte {
 //
 // 海拔是整数米、不乘 1e8——这是最容易搞错的地方（经纬度才乘）。
 // 4 号位是 unknown_value4 而非 altitude，别按顺序猜字段号。
+
+// findFieldMsg 在 fields 中找 no 号且 wt==2 的字段, 返回其内层 message 字节。
+func findFieldMsg(fields []pfield, no int) ([]byte, bool) {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 2 {
+			inner, err := innerData(fields[i].content)
+			if err != nil {
+				return nil, false
+			}
+			return inner, true
+		}
+	}
+	return nil, false
+}
+
+// findVarint 在 fields 中找 no 号且 wt==0 的字段, 返回其 varint 值。
+func findVarint(fields []pfield, no int) (uint64, bool) {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 0 {
+			v, _, err := readVarint(fields[i].content, 0)
+			if err != nil {
+				return 0, false
+			}
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// setFieldContent 把 no 号 wt==2 字段的内容替换为 newMsg (重算长度与 raw)。
+func setFieldContent(fields []pfield, no int, newMsg []byte) []pfield {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 2 {
+			fields[i].content = append(append([]byte{}, writeVarint(uint64(len(newMsg)))...), newMsg...)
+			fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+			return fields
+		}
+	}
+	return fields
+}
+
+// rewriteLocationFields 改写单个 Location 的经纬度/精度/海拔 (度*1e8)。
+func rewriteLocationFields(lf []pfield, lat, lon float64, hacc int, alt float64, vacc int) []pfield {
+	lf = upsertVarintField(lf, 1, uint64(int64(math.Round(lat*1e8)))) // latitude
+	lf = upsertVarintField(lf, 2, uint64(int64(math.Round(lon*1e8)))) // longitude
+	lf = upsertVarintField(lf, 3, uint64(hacc))                        // horizontal_accuracy
+	lf = upsertVarintField(lf, 6, uint64(vacc))                        // vertical_accuracy
+	lf = upsertVarintField(lf, 5, uint64(int64(math.Round(alt))))      // altitude
+	return lf
+}
+
+// rewriteWLoc 把 WLOC 响应里所有 AP 的真实坐标整体平移到假坐标。
+//
+// Apple 的 /clls/wloc 响应里携带两类"定位容器", 二者都含真实经纬度, iOS 都会
+// 用来做三角定位, 必须统统改写, 否则真实位置泄漏:
+//   - field 2  = WifiDevice, 内部 field 2 = Location
+//   - field 22 = AP 记录,    内部 field 5 = Location (Apple 返回的真实 AP 坐标!)
+//
+// 旧版只处理 field 2, 漏掉 field 22 => 大量真实 AP 坐标静默透传, 设备算出真实位置。
+//
+// 平移策略: 先算响应内所有 Location 的真实质心, 再把每个 Location 平移
+// (fake + (real - center)), 保留 AP 之间的相对几何, 避免几百个坐标全重合被 iOS 拒算。
 func rewriteWLoc(pb []byte, lat, lon float64, hacc int, alt float64, vacc int) ([]byte, bool, error) {
 	fields, err := parseFields(pb)
 	if err != nil {
 		return nil, false, err
 	}
-	changed := false
-	// 顶层 AppleWLoc: field 2 = repeated WifiDevice (wt==2)
+	type locRef struct {
+		containerIdx int
+		locFieldNo   int
+	}
+	var locs []locRef
 	for i := range fields {
-		if fields[i].no != 2 || fields[i].wt != 2 {
+		if fields[i].wt != 2 {
 			continue
 		}
-		wd, err := innerData(fields[i].content)
+		switch fields[i].no {
+		case 2:
+			locs = append(locs, locRef{i, 2})
+		case 22:
+			locs = append(locs, locRef{i, 5})
+		}
+	}
+	if len(locs) == 0 {
+		return pb, false, nil
+	}
+	// 第一遍: 计算真实坐标质心 (平移基准)。
+	var sumLat, sumLon float64
+	var n int
+	for _, lr := range locs {
+		inner, err := innerData(fields[lr.containerIdx].content)
 		if err != nil {
 			return nil, false, err
 		}
-		wdf, err := parseFields(wd)
+		cf, err := parseFields(inner)
 		if err != nil {
 			return nil, false, err
 		}
-		// WifiDevice: field 2 = Location (wt==2)
-		for j := range wdf {
-			if wdf[j].no != 2 || wdf[j].wt != 2 {
-				continue
-			}
-			loc, err := innerData(wdf[j].content)
-			if err != nil {
-				return nil, false, err
-			}
-			locf, err := parseFields(loc)
-			if err != nil {
-				return nil, false, err
-			}
-			// 经纬度：度 * 1e8
-			locf = upsertVarintField(locf, 1, uint64(int64(math.Round(lat*1e8)))) // latitude
-			locf = upsertVarintField(locf, 2, uint64(int64(math.Round(lon*1e8)))) // longitude
-			// 水平精度：整数米
-			locf = upsertVarintField(locf, 3, uint64(hacc)) // horizontal_accuracy
-			// 垂直精度：整数米
-			locf = upsertVarintField(locf, 6, uint64(vacc)) // vertical_accuracy
-			// 海拔：整数米，不缩放。负海拔（below sea level）用
-			// int64 的补码交给 varint 编码，与 protobuf 的 int64 语义一致。
-			locf = upsertVarintField(locf, 5, uint64(int64(math.Round(alt)))) // altitude
-
-			// 刻意**不**动字段 4（unknown_value4）。上游 Swift 那边写 3，
-			// 但它是整段构造 Location、不存在"透传"问题；我们是改写
-			// Apple 自己的响应，原则是"只动要改的字段，其余原样保留"。
-			// 覆盖它会破坏响应里其它未知的定位语义。
-
-			newLoc := serializeFields(locf)
-			wdf[j].content = append(append([]byte{}, writeVarint(uint64(len(newLoc)))...), newLoc...)
-			wdf[j].raw = append(append([]byte{}, wdf[j].tag...), wdf[j].content...)
-			changed = true
+		locMsg, ok := findFieldMsg(cf, lr.locFieldNo)
+		if !ok {
+			continue
 		}
-		newWd := serializeFields(wdf)
-		fields[i].content = append(append([]byte{}, writeVarint(uint64(len(newWd)))...), newWd...)
-		fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+		lf, err := parseFields(locMsg)
+		if err != nil {
+			return nil, false, err
+		}
+		vLat, ok1 := findVarint(lf, 1)
+		vLon, ok2 := findVarint(lf, 2)
+		if !ok1 || !ok2 {
+			continue
+		}
+		sumLat += float64(int64(vLat)) / 1e8
+		sumLon += float64(int64(vLon)) / 1e8
+		n++
+	}
+	if n == 0 {
+		return pb, false, nil
+	}
+	centerLat := sumLat / float64(n)
+	centerLon := sumLon / float64(n)
+	// 第二遍: 平移改写每个 Location。
+	changed := false
+	for _, lr := range locs {
+		inner, err := innerData(fields[lr.containerIdx].content)
+		if err != nil {
+			return nil, false, err
+		}
+		cf, err := parseFields(inner)
+		if err != nil {
+			return nil, false, err
+		}
+		locMsg, ok := findFieldMsg(cf, lr.locFieldNo)
+		if !ok {
+			continue
+		}
+		lf, err := parseFields(locMsg)
+		if err != nil {
+			return nil, false, err
+		}
+		vLat, ok1 := findVarint(lf, 1)
+		vLon, ok2 := findVarint(lf, 2)
+		if !ok1 || !ok2 {
+			continue
+		}
+		realLat := float64(int64(vLat)) / 1e8
+		realLon := float64(int64(vLon)) / 1e8
+		newLat := lat + (realLat - centerLat)
+		newLon := lon + (realLon - centerLon)
+		lf = rewriteLocationFields(lf, newLat, newLon, hacc, alt, vacc)
+		newLoc := serializeFields(lf)
+		cf = setFieldContent(cf, lr.locFieldNo, newLoc)
+		newContainer := serializeFields(cf)
+		fields[lr.containerIdx].content = append(append([]byte{}, writeVarint(uint64(len(newContainer)))...), newContainer...)
+		fields[lr.containerIdx].raw = append(append([]byte{}, fields[lr.containerIdx].tag...), fields[lr.containerIdx].content...)
+		changed = true
 	}
 	if !changed {
 		return pb, false, nil
@@ -570,6 +692,39 @@ func gzipData(b []byte) ([]byte, error) {
 		return nil, err
 	}
 	return buf.Bytes(), nil
+}
+
+// dumpWlocResp 把 /clls/wloc 响应（解压后）以 hex 落盘到 /tmp/wloc_dump.log,
+// 便于离线分析真实 protobuf / 信封结构 (含偶发的"透传未改写"类型)。
+// 仅本地临时诊断用, 不进版本库, 分析完可删除。
+var wlocDumpMu sync.Mutex
+
+// dumpWlocResp 把 /clls/wloc 响应 (解压后) 以 hex 落盘到 /tmp/wloc_dump.log,
+// 便于离线分析真实 protobuf / 信封结构。
+//
+// ⚠️ 默认关闭: 每个响应都会追加写盘, 路由器 /tmp 多为受限 tmpfs, 长期运行会撑爆。
+// 仅在需要时临时开启: 启动 wlocop 前设 WLOC_DUMP=1 (如 /etc/rc.local 或 procd 环境变量)。
+// 调试完务必关闭, 并 `rm -f /tmp/wloc_dump.log` 释放空间。
+func dumpWlocResp(tag string, raw []byte) {
+	if os.Getenv("WLOC_DUMP") != "1" {
+		return
+	} // 默认关闭, 避免 /tmp 被持续写满
+	gz := len(raw) >= 2 && raw[0] == 0x1f && raw[1] == 0x8b
+	diag := raw
+	if gz {
+		if d, err := gunzipData(raw); err == nil {
+			diag = d
+		}
+	}
+	wlocDumpMu.Lock()
+	defer wlocDumpMu.Unlock()
+	f, err := os.OpenFile("/tmp/wloc_dump.log", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	ts := time.Now().Format("15:04:05")
+	fmt.Fprintf(f, "[%s] %s gzip=%v len=%d\n%s\n", ts, tag, gz, len(diag), hex.EncodeToString(diag))
 }
 
 // ===================== 上游 (真实 Apple) 客户端 =====================
@@ -760,13 +915,10 @@ func newHandler(st *store, up *http.Client) http.Handler {
 		if strings.Contains(r.URL.Path, "/clls/wloc") {
 			s := st.get()
 			if s.Enabled {
-				if patched, changed, err := patchWloc(body, s.Latitude, s.Longitude,
-					s.horizontalAcc(), s.altitudeOrDefault(), s.verticalAcc()); err == nil && changed {
-					log.Printf("[patch] 已改写 WLOC 定位 -> lat=%v lon=%v hacc=%d alt=%v vacc=%d",
-						s.Latitude, s.Longitude, s.horizontalAcc(),
-						s.altitudeOrDefault(), s.verticalAcc())
-					body = patched
-				} else if err != nil {
+				dumpWlocResp("orig", body)
+				patched, changed, err := patchWloc(body, s.Latitude, s.Longitude,
+					s.horizontalAcc(), s.altitudeOrDefault(), s.verticalAcc())
+				if err != nil {
 					log.Printf("[patch] 改写失败: %v", err)
 					// 诊断: 打印响应前若干字节 hex, 确认真实信封/格式
 					// body 是 gzip, 解压后再看才有意义
@@ -781,6 +933,27 @@ func newHandler(st *store, up *http.Client) http.Handler {
 						n = 48
 					}
 					log.Printf("[patch] body[%d]=%s", len(diag), hex.EncodeToString(diag[:n]))
+				} else if changed {
+					log.Printf("[patch] 已改写 WLOC 定位 -> lat=%v lon=%v hacc=%d alt=%v vacc=%d",
+						s.Latitude, s.Longitude, s.horizontalAcc(),
+						s.altitudeOrDefault(), s.verticalAcc())
+					dumpWlocResp("patched", patched)
+					body = patched
+				} else {
+					// 透传未改写: 解析成功但未命中可写字段。这类是真实定位泄漏点。
+					// dump 解压后响应, 确认其 protobuf/信封结构为何没被 rewriteWLoc 命中。
+					diag := body
+					if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+						if gz, gerr := gunzipData(body); gerr == nil {
+							diag = gz
+						}
+					}
+					n := len(diag)
+					if n > 512 {
+						n = 512
+					}
+					log.Printf("[patch] 透传未改写 gzip=%v len=%d first=%s",
+						body[0] == 0x1f && body[1] == 0x8b, len(diag), hex.EncodeToString(diag[:n]))
 				}
 			}
 		}

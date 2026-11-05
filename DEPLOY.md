@@ -84,15 +84,18 @@ ssh root@192.168.5.2 "chmod +x /usr/bin/wlocop && /usr/bin/wlocop -version"
 SSH 进路由器，创建目录并生成：
 
 ```bash
-ssh root@192.168.5.2
+ssh root@<路由器后台 IP>
 
 mkdir -p /etc/wlocop /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private
 
 # 生成 Root CA + gs-loc.apple.com 叶子证书 + 自签 mobileconfig（含 IKEv2 VPN payload）
-/usr/bin/wlocop genca -server 192.168.5.2 -out /etc/wlocop -www /www
+# -server 必须显式传: 二进制里的默认值只是早期示例地址, 不传会写错 RemoteAddress / IP SAN
+SERVER="$(wlocop-env vpn-server)"          # 自动探测 LAN IP (或配置的 WAN IP / 固定值)
+/usr/bin/wlocop genca -server "$SERVER" -out /etc/wlocop -www /www
 ```
 
 > **参数名注意**：是 `-out`（证书目录）和 `-www`（mobileconfig 输出目录），**不是** `-outDir`。
+> 包装好的 ipk 不需要手动跑这条：`init.d/wlocop` 每次启动都会自动用探测到的地址调用 `genca`。
 > mobileconfig 默认输出到 `-www` 指定的目录（示例 `/www/wlocop-ca.mobileconfig`），
 > 这样 iPhone 可直接访问 `http://<路由器IP>/wlocop-ca.mobileconfig` 下载安装。
 >
@@ -105,7 +108,7 @@ mkdir -p /etc/wlocop /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private
 /etc/wlocop/ca.crt            # wlocop Root CA（MITM 用）
 /etc/wlocop/ca.key
 /etc/wlocop/gs-loc.apple.com.crt   # 叶子证书
-                             #   SAN = gs-loc.apple.com, gs-loc-cn.apple.com, IP:192.168.5.2
+                             #   SAN = gs-loc.apple.com, gs-loc-cn.apple.com, IP:<-server 指定的地址>
 /etc/wlocop/gs-loc.apple.com.key
 /www/wlocop-ca.mobileconfig        # 含 CA + IKEv2 VPN 两段（注意落在 -www 指定的目录）
 ```

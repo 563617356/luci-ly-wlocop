@@ -14,12 +14,18 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"flag"
@@ -32,6 +38,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -39,11 +46,50 @@ import (
 
 // ===================== 坐标设置 =====================
 
+// 默认值与上游 OpenHRTT/wloc 的 AppWLocLockParameters 保持一致
+// (2026-10-06 起上游把水平精度从 39 收到 4、垂直精度从 1000 收到 10)。
+const (
+	defaultHorizontalAccuracy = 4
+	defaultVerticalAccuracy   = 10
+	defaultAltitude           = 480.0
+)
+
 type settings struct {
 	Latitude  float64 `json:"latitude"`
 	Longitude float64 `json:"longitude"`
-	Accuracy  int     `json:"accuracy"`
-	Enabled   bool    `json:"enabled"` // clear 时为 false, 此时不改写 WLOC
+	Accuracy  int     `json:"accuracy"` // 水平精度 (m)
+	// 海拔 (m)，可为负，也可能就是 0（海平面）。所以用指针区分
+	// 「旧文件没有这个字段」与「用户明确要 0」——用 == 0 判默认值
+	// 会把海平面高度的合法设置悄悄改回 480。
+	Altitude *float64 `json:"altitude,omitempty"`
+	// 垂直精度 (m)。同样用指针区分「未设置」与「明确要 0」。
+	VerticalAccuracy *int `json:"vertical_accuracy,omitempty"`
+
+	Enabled bool `json:"enabled"` // clear 时为 false, 此时不改写 WLOC
+}
+
+// verticalAcc 返回实际使用的垂直精度。
+func (st settings) verticalAcc() int {
+	if st.VerticalAccuracy == nil {
+		return defaultVerticalAccuracy
+	}
+	return *st.VerticalAccuracy
+}
+
+// horizontalAcc 返回实际使用的水平精度。
+func (st settings) horizontalAcc() int {
+	if st.Accuracy <= 0 {
+		return defaultHorizontalAccuracy
+	}
+	return st.Accuracy
+}
+
+// altitudeOrDefault 返回实际使用的海拔。
+func (st settings) altitudeOrDefault() float64 {
+	if st.Altitude == nil {
+		return defaultAltitude
+	}
+	return *st.Altitude
 }
 
 type store struct {
@@ -53,15 +99,17 @@ type store struct {
 }
 
 func newStore(path string) *store {
-	s := &store{path: path, cur: settings{Accuracy: 25, Enabled: false}}
+	s := &store{path: path, cur: settings{Accuracy: defaultHorizontalAccuracy, Enabled: false}}
 	if b, err := os.ReadFile(path); err == nil {
 		var s2 settings
 		if json.Unmarshal(b, &s2) == nil {
-			if s2.Accuracy == 0 {
-				s2.Accuracy = 25
+			if s2.Accuracy <= 0 {
+				s2.Accuracy = defaultHorizontalAccuracy
 			}
 			s.cur = s2
-			log.Printf("[store] 已加载已保存坐标 lat=%v lon=%v acc=%v enabled=%v", s2.Latitude, s2.Longitude, s2.Accuracy, s2.Enabled)
+			log.Printf("[store] 已加载已保存坐标 lat=%v lon=%v hacc=%v alt=%v vacc=%v enabled=%v",
+				s2.Latitude, s2.Longitude, s2.horizontalAcc(),
+				s2.altitudeOrDefault(), s2.verticalAcc(), s2.Enabled)
 		}
 	}
 	return s
@@ -73,22 +121,35 @@ func (s *store) get() settings {
 	return s.cur
 }
 
-func (s *store) set(lat, lon float64, acc int) {
-	if acc == 0 {
-		acc = 25
+func (s *store) set(lat, lon float64, hacc int, alt float64, vacc int) {
+	if hacc <= 0 {
+		hacc = defaultHorizontalAccuracy
+	}
+	if vacc < 0 {
+		vacc = defaultVerticalAccuracy
 	}
 	s.mu.Lock()
-	s.cur = settings{Latitude: lat, Longitude: lon, Accuracy: acc, Enabled: true}
+	v := vacc
+	a := alt
+	s.cur = settings{
+		Latitude:         lat,
+		Longitude:        lon,
+		Accuracy:         hacc,
+		Altitude:         &a,
+		VerticalAccuracy: &v,
+		Enabled:          true,
+	}
 	s.mu.Unlock()
 	b, _ := json.Marshal(s.cur)
 	_ = os.WriteFile(s.path, b, 0644)
-	log.Printf("[store] 更新坐标 lat=%v lon=%v acc=%v", lat, lon, acc)
+	log.Printf("[store] 更新坐标 lat=%v lon=%v hacc=%v alt=%v vacc=%v",
+		lat, lon, hacc, alt, vacc)
 }
 
 // clear 停用改写并删除持久化文件 (下次 newStore 默认不生效)
 func (s *store) clear() {
 	s.mu.Lock()
-	s.cur = settings{Accuracy: 25, Enabled: false}
+	s.cur = settings{Accuracy: defaultHorizontalAccuracy, Enabled: false}
 	s.mu.Unlock()
 	_ = os.Remove(s.path)
 	log.Printf("[store] 已清除坐标")
@@ -103,7 +164,11 @@ func readVarint(b []byte, pos int) (uint64, int, error) {
 	for pos < len(b) {
 		i := uint64(b[pos])
 		pos++
-		if n < 56 {
+		// uint64 共 64 位 = 10 字节 varint（ceil(64/7)=10）。
+		// 原来的 `if n < 56` 会把第 9、10 字节直接丢掉，于是
+		// int64 负数的补码高位丢失——负海拔 -50 读回来变成
+		// 72057594037927886（= 2^56-50）。上限只该防溢出，不该截断。
+		if n < 64 {
 			a += (i & 0x7f) * r
 		}
 		if i&0x80 == 0 {
@@ -134,14 +199,36 @@ func writeVarint(v uint64) []byte {
 	return out
 }
 
+// ===================== WLOC protobuf 改写 =====================
+//
+// Apple WLOC 响应结构 (取自 OpenHRTT/wloc 的 BSSIDApp.pb.swift, 已验证 iOS 17):
+//   AppleWLoc {                  // 顶层 message (proto name "AppleWLoc")
+//     repeated WifiDevice wifi_devices = 2;
+//   }
+//   WifiDevice {
+//     string bssid      = 1;
+//     Location location = 2;     // 嵌套 message
+//   }
+//   Location {
+//     int64 latitude           = 1;  // round(lat * 1e8)
+//     int64 longitude          = 2;  // round(lon * 1e8)
+//     int64 horizontal_accuracy = 3;
+//     // 其余字段原样保留
+//   }
+// 响应外层还包了一个信封: 8 字节固定前缀 + 2 字节大端长度 + protobuf 裸数据
+// (参考 OpenHRTT AppWLocMutator.responsePrefix)。
+
 type pfield struct {
-	fieldNo  int
-	wireType int
-	value    uint64
-	raw      []byte
+	no      int
+	wt      int
+	tag     []byte // varint tag (key) 字节
+	content []byte // wt==2: varint(len)+data; 其余: 值字节
+	raw     []byte // 完整字段字节 = tag + content (用于 round-trip 回写)
 }
 
-func parseProtobuf(b []byte) ([]pfield, error) {
+// parseFields 把一段 protobuf 字节解析为字段列表。
+// 每个字段保留 raw (完整 wire 编码), 改写时原样回写, 保证 unknown 字段不丢。
+func parseFields(b []byte) ([]pfield, error) {
 	var fields []pfield
 	pos := 0
 	for pos < len(b) {
@@ -151,81 +238,277 @@ func parseProtobuf(b []byte) ([]pfield, error) {
 			return nil, err
 		}
 		pos = np
-		fieldNo := int(key >> 3)
-		wireType := int(key & 7)
-		if fieldNo == 0 {
+		no := int(key >> 3)
+		wt := int(key & 7)
+		if no == 0 {
 			return nil, fmt.Errorf("invalid protobuf field 0 at %d", start)
 		}
-		var value uint64
-		switch wireType {
+		var content []byte
+		switch wt {
 		case 0:
 			v, np2, err := readVarint(b, pos)
 			if err != nil {
 				return nil, err
 			}
-			value = v
+			content = b[pos:np2]
 			pos = np2
+			_ = v
 		case 1:
+			content = b[pos : pos+8]
 			pos += 8
 		case 2:
 			ln, np2, err := readVarint(b, pos)
 			if err != nil {
 				return nil, err
 			}
+			content = b[pos : np2+int(ln)]
 			pos = np2 + int(ln)
 		case 5:
+			content = b[pos : pos+4]
 			pos += 4
 		default:
-			return nil, fmt.Errorf("unsupported wire type %d", wireType)
+			return nil, fmt.Errorf("unsupported wire type %d at %d", wt, start)
 		}
-		raw := make([]byte, pos-start)
-		copy(raw, b[start:pos])
-		fields = append(fields, pfield{fieldNo: fieldNo, wireType: wireType, value: value, raw: raw})
+		fields = append(fields, pfield{
+			no:      no,
+			wt:      wt,
+			tag:     append([]byte{}, b[start:np]...),
+			content: append([]byte{}, content...),
+			raw:     append([]byte{}, b[start:pos]...),
+		})
 	}
 	return fields, nil
 }
 
-func encodeField(fieldNo, wireType int, value uint64) []byte {
-	tag := writeVarint(uint64(fieldNo<<3 | wireType))
-	if wireType == 0 {
-		return append(tag, writeVarint(value)...)
+// serializeFields 把字段列表拼回 protobuf 字节 (用 raw, 保证 round-trip 安全)。
+func serializeFields(fields []pfield) []byte {
+	var out []byte
+	for _, f := range fields {
+		out = append(out, f.raw...)
 	}
-	return tag
+	return out
 }
 
-// patchWloc 解析 WLOC 响应, 改写 field1=lat field2=lon field3=acc (varint=round(坐标*1e8)),
-// 其余字段原样透传。若缺 field1/field2 则原样返回 (changed=false)。
-func patchWloc(resp []byte, lat, lon float64, acc int) ([]byte, bool, error) {
-	fields, err := parseProtobuf(resp)
+// setVarintField 把 fields 中 no 号且 wt==0 的字段值改为 v (重编码 raw)。
+func setVarintField(fields []pfield, no int, v uint64) []pfield {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 0 {
+			fields[i].content = writeVarint(v)
+			fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+		}
+	}
+	return fields
+}
+
+// upsertVarintField 把 no 号 wt==0 字段设为 v；**字段不存在则追加**。
+//
+// 为什么必须有这个：setVarintField 只改已存在的字段，而 Apple 的
+// /clls/wloc 响应里 altitude(5) 与 vertical_accuracy(6) 通常根本不存在
+// —— 那正是设备没上报的东西。用 setVarintField 写它们等于什么都没做，
+// 而且不报错，最难发现。
+//
+// 追加时按字段号升序插入。protobuf 不要求有序，但保持有序让
+// 输出与上游 SwiftProtobuf 一致，便于逐字节比对调试。
+func upsertVarintField(fields []pfield, no int, v uint64) []pfield {
+	for i := range fields {
+		if fields[i].no == no && fields[i].wt == 0 {
+			fields[i].content = writeVarint(v)
+			fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
+			return fields
+		}
+	}
+	// 该号段不存在（同号不同 wire type 也要避开），构造新字段插入
+	tag := writeVarint(uint64(no)<<3 | 0)
+	content := writeVarint(v)
+	nf := pfield{
+		no:      no,
+		wt:      0,
+		tag:     tag,
+		content: content,
+		raw:     append(append([]byte{}, tag...), content...),
+	}
+	// 找第一个字段号大于 no 的位置
+	pos := len(fields)
+	for i := range fields {
+		if fields[i].no > no {
+			pos = i
+			break
+		}
+	}
+	out := make([]pfield, 0, len(fields)+1)
+	out = append(out, fields[:pos]...)
+	out = append(out, nf)
+	out = append(out, fields[pos:]...)
+	return out
+}
+
+// innerData 从 wt==2 字段的 content 中剥出内层 message 字节 (跳过长度前缀)。
+func innerData(content []byte) ([]byte, error) {
+	ln, dp, err := readVarint(content, 0)
+	if err != nil {
+		return nil, err
+	}
+	if dp+int(ln) > len(content) {
+		return nil, fmt.Errorf("nested message length overflow")
+	}
+	return content[dp : dp+int(ln)], nil
+}
+
+// stripEnvelope 去掉 Apple WLOC 响应的 8 字节前缀 + 2 字节大端长度信封。
+// 不匹配则原样返回 (兼容抓包得到的裸 protobuf)。
+func stripEnvelope(body []byte) ([]byte, bool) {
+	prefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
+	if len(body) >= 10 && bytes.Equal(body[:8], prefix) {
+		length := int(body[8])<<8 | int(body[9])
+		if 10+length <= len(body) {
+			return body[10 : 10+length], true
+		}
+	}
+	return body, false
+}
+
+// wrapEnvelope 把 protobuf 裸数据重新包回响应信封。
+func wrapEnvelope(p []byte) []byte {
+	out := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
+	out = append(out, byte((len(p)>>8)&0xff), byte(len(p)&0xff))
+	return append(out, p...)
+}
+
+// rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的定位参数。
+// 返回 (改写后 protobuf, 是否改动, 错误)。
+//
+// Location 的字段号取自上游 OpenHRTT/wloc 的 BSSIDApp.pb.swift（权威定义）：
+//
+//	1 latitude             int64  round(deg * 1e8)
+//	2 longitude            int64  round(deg * 1e8)
+//	3 horizontal_accuracy  int64  米
+//	4 unknown_value4       int64  上游固定写 3
+//	5 altitude             int64  round(米)，注意**不乘缩放因子**
+//	6 vertical_accuracy    int64  米
+//
+// 海拔是整数米、不乘 1e8——这是最容易搞错的地方（经纬度才乘）。
+// 4 号位是 unknown_value4 而非 altitude，别按顺序猜字段号。
+func rewriteWLoc(pb []byte, lat, lon float64, hacc int, alt float64, vacc int) ([]byte, bool, error) {
+	fields, err := parseFields(pb)
 	if err != nil {
 		return nil, false, err
 	}
-	hasLat, hasLon := false, false
-	for _, f := range fields {
-		if f.fieldNo == 1 && f.wireType == 0 {
-			hasLat = true
+	changed := false
+	// 顶层 AppleWLoc: field 2 = repeated WifiDevice (wt==2)
+	for i := range fields {
+		if fields[i].no != 2 || fields[i].wt != 2 {
+			continue
 		}
-		if f.fieldNo == 2 && f.wireType == 0 {
-			hasLon = true
+		wd, err := innerData(fields[i].content)
+		if err != nil {
+			return nil, false, err
 		}
+		wdf, err := parseFields(wd)
+		if err != nil {
+			return nil, false, err
+		}
+		// WifiDevice: field 2 = Location (wt==2)
+		for j := range wdf {
+			if wdf[j].no != 2 || wdf[j].wt != 2 {
+				continue
+			}
+			loc, err := innerData(wdf[j].content)
+			if err != nil {
+				return nil, false, err
+			}
+			locf, err := parseFields(loc)
+			if err != nil {
+				return nil, false, err
+			}
+			// 经纬度：度 * 1e8
+			locf = upsertVarintField(locf, 1, uint64(int64(math.Round(lat*1e8)))) // latitude
+			locf = upsertVarintField(locf, 2, uint64(int64(math.Round(lon*1e8)))) // longitude
+			// 水平精度：整数米
+			locf = upsertVarintField(locf, 3, uint64(hacc)) // horizontal_accuracy
+			// 垂直精度：整数米
+			locf = upsertVarintField(locf, 6, uint64(vacc)) // vertical_accuracy
+			// 海拔：整数米，不缩放。负海拔（below sea level）用
+			// int64 的补码交给 varint 编码，与 protobuf 的 int64 语义一致。
+			locf = upsertVarintField(locf, 5, uint64(int64(math.Round(alt)))) // altitude
+
+			// 刻意**不**动字段 4（unknown_value4）。上游 Swift 那边写 3，
+			// 但它是整段构造 Location、不存在"透传"问题；我们是改写
+			// Apple 自己的响应，原则是"只动要改的字段，其余原样保留"。
+			// 覆盖它会破坏响应里其它未知的定位语义。
+
+			newLoc := serializeFields(locf)
+			wdf[j].content = append(append([]byte{}, writeVarint(uint64(len(newLoc)))...), newLoc...)
+			wdf[j].raw = append(append([]byte{}, wdf[j].tag...), wdf[j].content...)
+			changed = true
+		}
+		newWd := serializeFields(wdf)
+		fields[i].content = append(append([]byte{}, writeVarint(uint64(len(newWd)))...), newWd...)
+		fields[i].raw = append(append([]byte{}, fields[i].tag...), fields[i].content...)
 	}
-	if !hasLat || !hasLon {
-		return resp, false, nil
+	if !changed {
+		return pb, false, nil
 	}
-	var out []byte
-	for _, f := range fields {
-		switch {
-		case f.fieldNo == 1 && f.wireType == 0:
-			out = append(out, encodeField(1, 0, uint64(math.Round(lat*1e8)))...)
-		case f.fieldNo == 2 && f.wireType == 0:
-			out = append(out, encodeField(2, 0, uint64(math.Round(lon*1e8)))...)
-		case f.fieldNo == 3 && f.wireType == 0:
-			out = append(out, encodeField(3, 0, uint64(acc))...)
-		default:
-			out = append(out, f.raw...)
+	return serializeFields(fields), true, nil
+}
+
+// patchWloc 改写 WLOC 响应坐标。
+// Apple 的 /clls/wloc 响应是 gzip 压缩的 (Content-Encoding: gzip), 且可能带信封,
+// 内部自动 gunzip → 剥/包信封 → 改写嵌套坐标 → 重新 gzip。
+func patchWloc(body []byte, lat, lon float64, hacc int, alt float64, vacc int) ([]byte, bool, error) {
+	wasGzip := false
+	data := body
+	if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+		wasGzip = true
+		gz, err := gunzipData(body)
+		if err != nil {
+			return nil, false, fmt.Errorf("gunzip: %w", err)
 		}
+		data = gz
+	}
+
+	inner, hadEnv := stripEnvelope(data)
+	pb, changed, err := rewriteWLoc(inner, lat, lon, hacc, alt, vacc)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return body, false, nil
+	}
+	out := pb
+	if hadEnv {
+		out = wrapEnvelope(pb)
+	}
+	if wasGzip {
+		gz, err := gzipData(out)
+		if err != nil {
+			return nil, false, fmt.Errorf("gzip: %w", err)
+		}
+		out = gz
 	}
 	return out, true, nil
+}
+
+// gunzipData 解压 gzip 流。
+func gunzipData(b []byte) ([]byte, error) {
+	r, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	return io.ReadAll(r)
+}
+
+// gzipData 压缩为 gzip 流 (默认压缩级别, 含 zlib 头)。
+func gzipData(b []byte) ([]byte, error) {
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	if _, err := w.Write(b); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // ===================== 上游 (真实 Apple) 客户端 =====================
@@ -301,17 +584,70 @@ func main() {
 		log.Fatalf("加载叶子证书失败: %v", err)
 	}
 
+	// ClientHello 诊断: iOS 的系统守护进程(locationd)不信证书时, net/http 只会笼统打
+	// "TLS handshake error ... EOF", 看不出是 SNI 不符 / 版本不符 / 还是证书被拒。
+	//
+	// 注意: 这里必须用 GetCertificate 而不是 GetConfigForClient —— 一旦设置了
+	// GetConfigForClient, Go 的 net/http 会认为 TLS 配置由用户托管, 从而【不再自动启用 HTTP/2】,
+	// 于是 ALPN 只会协商出 http/1.1。而真实的 gs-loc 是支持 h2 的, 少了 h2 会让 iOS 侧的行为
+	// 与线上不一致, 正是这类隐蔽差异会让 locationd 直接断链。GetCertificate 既能拿到
+	// ClientHello 做诊断, 又能保留 Go 的自动 h2 配置。
+	tlsCfg := &tls.Config{
+		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			log.Printf("[tls] ClientHello from=%s SNI=%q versions=%v alpn=%v sigschemes=%d ciphers=%d",
+				chi.Conn.RemoteAddr(), chi.ServerName, chi.SupportedVersions,
+				chi.SupportedProtos, len(chi.SignatureSchemes), len(chi.CipherSuites))
+			return &cert, nil
+		},
+	}
+
 	mux := newHandler(st, up)
 
+	// 请求级诊断: 只要能看到 [req] 就说明 TLS 握手【成功】了; 只有 [tls] 没有 [req] 说明被拒。
+	// 用 UA 区分访问来源 (Safari vs locationd 这类系统守护进程)。
+	var handler http.Handler = logRequests(mux)
+
 	srv := &http.Server{
-		Addr:    *listen,
-		Handler: mux,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-		},
+		Addr:      *listen,
+		Handler:   handler,
+		TLSConfig: tlsCfg,
 	}
 	log.Printf("[wlocop] 监听 %s, 上游 DNS=%s", *listen, *upstreamDNS)
 	log.Fatal(srv.ListenAndServeTLS("", ""))
+}
+
+// logRequests 中间件: 每收到一个 HTTP 请求都打日志。
+// 这是判断握手成败的判据 —— 有 [req] = 握手成功; 只有 [tls] 没有 [req] = 客户端验完证书就断。
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ver, cipher := "", ""
+		if r.TLS != nil {
+			ver = tlsVerName(r.TLS.Version)
+			cipher = tls.CipherSuiteName(r.TLS.CipherSuite)
+		}
+		ua := r.Header.Get("User-Agent")
+		if len(ua) > 60 {
+			ua = ua[:60]
+		}
+		log.Printf("[req] from=%s host=%s %s %s proto=%s len=%d tls=%s/%s ua=%q",
+			r.RemoteAddr, r.Host, r.Method, r.URL.RequestURI(), r.Proto,
+			r.ContentLength, ver, cipher, ua)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func tlsVerName(v uint16) string {
+	switch v {
+	case tls.VersionTLS10:
+		return "TLS1.0"
+	case tls.VersionTLS11:
+		return "TLS1.1"
+	case tls.VersionTLS12:
+		return "TLS1.2"
+	case tls.VersionTLS13:
+		return "TLS1.3"
+	}
+	return fmt.Sprintf("0x%04x", v)
 }
 
 // newHandler 构建 HTTP 处理器:
@@ -363,11 +699,27 @@ func newHandler(st *store, up *http.Client) http.Handler {
 		if strings.Contains(r.URL.Path, "/clls/wloc") {
 			s := st.get()
 			if s.Enabled {
-				if patched, changed, err := patchWloc(body, s.Latitude, s.Longitude, s.Accuracy); err == nil && changed {
-					log.Printf("[patch] 已改写 WLOC 坐标 -> lat=%v lon=%v", s.Latitude, s.Longitude)
+				if patched, changed, err := patchWloc(body, s.Latitude, s.Longitude,
+					s.horizontalAcc(), s.altitudeOrDefault(), s.verticalAcc()); err == nil && changed {
+					log.Printf("[patch] 已改写 WLOC 定位 -> lat=%v lon=%v hacc=%d alt=%v vacc=%d",
+						s.Latitude, s.Longitude, s.horizontalAcc(),
+						s.altitudeOrDefault(), s.verticalAcc())
 					body = patched
 				} else if err != nil {
 					log.Printf("[patch] 改写失败: %v", err)
+					// 诊断: 打印响应前若干字节 hex, 确认真实信封/格式
+					// body 是 gzip, 解压后再看才有意义
+					diag := body
+					if len(body) >= 2 && body[0] == 0x1f && body[1] == 0x8b {
+						if gz, gerr := gunzipData(body); gerr == nil {
+							diag = gz
+						}
+					}
+					n := len(diag)
+					if n > 48 {
+						n = 48
+					}
+					log.Printf("[patch] body[%d]=%s", len(diag), hex.EncodeToString(diag[:n]))
 				}
 			}
 		}
@@ -391,7 +743,14 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 	case "query":
 		s := st.get()
 		if s.Enabled {
-			writeJSON(w, map[string]any{"success": true, "latitude": s.Latitude, "longitude": s.Longitude, "accuracy": s.Accuracy})
+			writeJSON(w, map[string]any{
+				"success":           true,
+				"latitude":          s.Latitude,
+				"longitude":         s.Longitude,
+				"accuracy":          s.horizontalAcc(),
+				"altitude":          s.altitudeOrDefault(),
+				"vertical_accuracy": s.verticalAcc(),
+			})
 		} else {
 			writeJSON(w, map[string]any{"success": false})
 		}
@@ -401,18 +760,45 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 	default: // save
 		lat := parseFloat(q.Get("lat"))
 		lon := parseFloat(q.Get("lon"))
-		acc := parseInt(q.Get("accuracy"))
-		if acc == nil {
-			acc = parseInt(q.Get("acc")) // 原前端用 acc 作精度别名
+		hacc := parseInt(q.Get("accuracy"))
+		if hacc == nil {
+			hacc = parseInt(q.Get("acc")) // 原前端用 acc 作精度别名
+		}
+		alt := parseFloat(q.Get("altitude"))
+		vacc := parseInt(q.Get("vertical_accuracy"))
+		if vacc == nil {
+			vacc = parseInt(q.Get("vacc")) // 短别名
 		}
 		if lat == nil || lon == nil {
 			writeJSON(w, map[string]any{"success": false, "error": "missing lat/lon"})
 			return
 		}
-		if acc == nil {
-			acc = intPtr(25)
+		if hacc == nil {
+			hacc = intPtr(defaultHorizontalAccuracy)
 		}
-		st.set(*lat, *lon, *acc)
+		if alt == nil {
+			alt = float64Ptr(defaultAltitude)
+		}
+		// 负海拔合法（低于海平面），只拒 NaN/Inf —— parseFloat 已经滤掉了。
+		if *alt > 1e7 || *alt < -1e7 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "altitude out of range (-10000000..10000000)"})
+			return
+		}
+		if vacc == nil {
+			vacc = intPtr(defaultVerticalAccuracy)
+		}
+		if *vacc < 0 || *vacc > 100000 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "vertical_accuracy out of range (0..100000)"})
+			return
+		}
+		if *hacc < 0 || *hacc > 100000 {
+			writeJSON(w, map[string]any{"success": false,
+				"error": "accuracy out of range (0..100000)"})
+			return
+		}
+		st.set(*lat, *lon, *hacc, *alt, *vacc)
 		writeJSON(w, map[string]any{"success": true})
 	}
 }
@@ -433,15 +819,37 @@ func startAdminAPI(adminListen, adminToken string, st *store) {
 		q := r.URL.Query()
 		lat := parseFloat(q.Get("lat"))
 		lon := parseFloat(q.Get("lon"))
-		acc := parseInt(q.Get("accuracy"))
+		hacc := parseInt(q.Get("accuracy"))
+		if hacc == nil {
+			hacc = parseInt(q.Get("acc"))
+		}
+		alt := parseFloat(q.Get("altitude"))
+		vacc := parseInt(q.Get("vertical_accuracy"))
+		if vacc == nil {
+			vacc = parseInt(q.Get("vacc"))
+		}
 		if lat == nil || lon == nil {
 			http.Error(w, "missing lat/lon", 400)
 			return
 		}
-		if acc == nil {
-			acc = intPtr(25)
+		if hacc == nil {
+			hacc = intPtr(defaultHorizontalAccuracy)
 		}
-		st.set(*lat, *lon, *acc)
+		if alt == nil {
+			alt = float64Ptr(defaultAltitude)
+		}
+		if *alt > 1e7 || *alt < -1e7 {
+			http.Error(w, "altitude out of range", 400)
+			return
+		}
+		if vacc == nil {
+			vacc = intPtr(defaultVerticalAccuracy)
+		}
+		if *vacc < 0 || *vacc > 100000 {
+			http.Error(w, "vertical_accuracy out of range", 400)
+			return
+		}
+		st.set(*lat, *lon, *hacc, *alt, *vacc)
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("ok"))
 	})
@@ -475,14 +883,26 @@ func runSetCli() {
 	fs := flag.NewFlagSet("set", flag.ExitOnError)
 	lat := fs.Float64("lat", 0, "纬度")
 	lon := fs.Float64("lon", 0, "经度")
-	acc := fs.Int("acc", 25, "精度(米)")
+	hacc := fs.Int("acc", defaultHorizontalAccuracy, "水平精度(米)")
+	alt := fs.Float64("altitude", defaultAltitude, "海拔(米，可为负)")
+	vacc := fs.Int("vacc", defaultVerticalAccuracy, "垂直精度(米)")
 	path := fs.String("settings", "/etc/wlocop/settings.json", "坐标文件路径")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		log.Fatalf("解析参数失败: %v", err)
 	}
+	if *alt > 1e7 || *alt < -1e7 {
+		log.Fatalf("海拔超出范围 (-10000000..10000000): %v", *alt)
+	}
+	if *vacc < 0 || *vacc > 100000 {
+		log.Fatalf("垂直精度超出范围 (0..100000): %v", *vacc)
+	}
+	if *hacc < 0 || *hacc > 100000 {
+		log.Fatalf("水平精度超出范围 (0..100000): %v", *hacc)
+	}
 	s := newStore(*path)
-	s.set(*lat, *lon, *acc)
-	fmt.Printf("ok lat=%v lon=%v acc=%v\n", *lat, *lon, *acc)
+	s.set(*lat, *lon, *hacc, *alt, *vacc)
+	fmt.Printf("ok lat=%v lon=%v hacc=%v alt=%v vacc=%v\n",
+		*lat, *lon, *hacc, *alt, *vacc)
 }
 
 func runClearCli() {
@@ -502,9 +922,24 @@ func runGenCA() {
 	wwwDir := fs.String("www", "/www", "mobileconfig 安装档输出目录 (iOS 一键装 CA)")
 	leafCN := fs.String("cn", "gs-loc.apple.com", "叶子证书 Common Name")
 	domains := fs.String("domains", "gs-loc.apple.com,gs-loc-cn.apple.com", "叶子证书 SAN 域名 (逗号分隔)")
+	serverIP := fs.String("server", "192.168.5.2", "路由器 LAN IP, 作为 IKEv2 VPN 服务端地址")
+	localIP := fs.String("local-ip", "", "当前路由器 LAN IP, 仅用于识别是否需要迁移旧的'两台都要上传'界面")
+	reuse := fs.Bool("reuse", false, "复用磁盘上已有的 CA/叶子证书, 仅重新生成 mobileconfig (幂等重装 Profile, 不推翻已信任的 CA)")
+	leafOnly := fs.Bool("leaf-only", false, "强制只重签叶子证书(沿用磁盘上已有的 CA)。用于修叶子证书本身的问题(如有效期超过 825 天), iPhone 上已信任的描述文件无需重装")
+	newCA := fs.Bool("new-ca", false, "强制重新签发 CA。换 CA 会让 iPhone 上已信任的旧根失效、必须重装描述文件, 默认有可用 CA 就复用")
 	caYears := fs.Int("ca-years", 10, "CA 证书有效期(年)")
 	leafYears := fs.Int("leaf-years", 5, "叶子证书有效期(年)")
-	if err := fs.Parse(os.Args[1:]); err != nil {
+	caDays := fs.Int("ca-days", 0, "CA 证书有效期(天), 非 0 时优先于 -ca-years")
+	leafDays := fs.Int("leaf-days", 800, "叶子证书有效期(天), 优先于 -leaf-years。默认 800 天 <= iOS 硬性上限 825 天")
+	// 注意这里必须剥掉子命令名 "genca" 本身: Go 的 flag 包一旦遇到非 flag 参数就会
+	// 【停止解析】并把其余参数当操作数丢弃。若直接 Parse(os.Args[1:]), 生产环境里
+	// "genca" 是第一个参数, 后面所有 flag 会被静默忽略、全部走默认值; 而单元测试通常
+	// 不传子命令名, 反而能通过 —— 这类 bug 只会在线上爆发, 务必在这里剥离。
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "genca" {
+		args = args[1:]
+	}
+	if err := fs.Parse(args); err != nil {
 		log.Fatalf("解析参数失败: %v", err)
 	}
 	if err := os.MkdirAll(*outDir, 0755); err != nil {
@@ -516,68 +951,254 @@ func runGenCA() {
 		sans[i] = strings.TrimSpace(sans[i])
 	}
 
-	// --- 1) 生成 CA ---
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		log.Fatalf("生成 CA 私钥失败: %v", err)
-	}
-	caTmpl := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "wlocop Root CA", Organization: []string{"wlocop"}},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().AddDate(*caYears, 0, 0),
-		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-		MaxPathLenZero:        false,
-	}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
-	if err != nil {
-		log.Fatalf("签发 CA 失败: %v", err)
-	}
-	caCert, err := x509.ParseCertificate(caDER)
-	if err != nil {
-		log.Fatalf("解析 CA 失败: %v", err)
-	}
-
-	// --- 2) 生成叶子证书 (CA 签发, 含 SAN) ---
-	leafKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		log.Fatalf("生成叶子私钥失败: %v", err)
-	}
-	leafTmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{CommonName: *leafCN, Organization: []string{"wlocop"}},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().AddDate(*leafYears, 0, 0),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     sans,
-	}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTmpl, caCert, &leafKey.PublicKey, caKey)
-	if err != nil {
-		log.Fatalf("签发叶子证书失败: %v", err)
-	}
-
-	// --- 3) 写盘 ---
 	caCrtPath := *outDir + "/ca.crt"
 	caKeyPath := *outDir + "/ca.key"
 	leafCrtPath := *outDir + "/gs-loc.apple.com.crt"
 	leafKeyPath := *outDir + "/gs-loc.apple.com.key"
-	writePEM(caCrtPath, "CERTIFICATE", caDER)
-	writePEM(caKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(caKey))
-	writePEM(leafCrtPath, "CERTIFICATE", leafDER)
-	writePEM(leafKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(leafKey))
-	_ = os.Chmod(caKeyPath, 0600)
-	_ = os.Chmod(leafKeyPath, 0600)
-	log.Printf("[genca] 已生成 CA/叶子证书: %s %s %s %s", caCrtPath, caKeyPath, leafCrtPath, leafKeyPath)
+
+	var (
+		caDER, leafDER []byte
+		caKey, leafKey *rsa.PrivateKey
+		caCert         *x509.Certificate
+		err            error
+	)
+
+	// 有效期后缀: 天数优先, 未指定时回落到年
+	caNotAfter := time.Now().AddDate(*caYears, 0, 0)
+	if *caDays > 0 {
+		caNotAfter = time.Now().AddDate(0, 0, *caDays)
+	}
+	leafNotAfter := time.Now().AddDate(*leafYears, 0, 0)
+	if *leafDays > 0 {
+		leafNotAfter = time.Now().AddDate(0, 0, *leafDays)
+	}
+
+	// 默认策略 = 智能复用: 磁盘上有能用且合规的证书就直接用, 只在明确违反 iOS 规则
+	// 时才重签。换 CA 代价最大(iPhone 上的旧根失效 → 必须重装描述文件), 所以 CA
+	// 默认永不重建, 除非磁盘上没有或用户显式 -new-ca。
+	leafIPs := []net.IP{}
+	if ip := net.ParseIP(*serverIP); ip != nil {
+		leafIPs = append(leafIPs, ip)
+	}
+
+	needLeaf := true
+	caLoaded := false
+
+	if !*newCA {
+		if cD, cC, cK, e1 := loadExistingCertKey(caCrtPath, caKeyPath); e1 == nil {
+			caDER, caCert, caKey = cD, cC, cK
+			caLoaded = true
+		} else if *leafOnly {
+			log.Fatalf("[genca] -leaf-only 依赖已存在的 CA, 加载失败: %v", e1)
+		} else {
+			// 不能静默吞掉: 换成新 CA 意味着 iPhone 上的旧根失效、必须重装描述文件,
+			// 这么重的后果必须能在日志里追到原因。
+			log.Printf("[genca] 无法复用现有 CA, 将签发新 CA (iPhone 需重装描述文件), 原因: %v", e1)
+		}
+	}
+
+	if caLoaded && !*leafOnly {
+		if lD, lC, lK, e2 := loadExistingCertKey(leafCrtPath, leafKeyPath); e2 == nil {
+			// -reuse: 用户明确要求原样复用, 跳过合规检查
+			var verr error
+			if !*reuse {
+				verr = checkLeafCompliance(lC, sans, leafIPs)
+			}
+			if verr != nil {
+				log.Printf("[genca] 现有叶子证书违反 iOS 规则, 将自动重签: %v", verr)
+			} else {
+				leafDER, leafKey = lD, lK
+				needLeaf = false
+				log.Printf("[genca] 复用现有 CA/叶子证书, 无需重装描述文件 (有效期至 %s)",
+					lC.NotAfter.Format("2006-01-02"))
+			}
+		} else {
+			log.Printf("[genca] 叶子证书不可用, 将重新签发: %v", e2)
+		}
+	}
+
+	if !caLoaded {
+		// --- 1) 生成 CA ---
+		caDER, caCert, caKey, err = newCAKeyPair(caNotAfter)
+		if err != nil {
+			log.Fatalf("签发 CA 失败: %v", err)
+		}
+		writePEM(caCrtPath, "CERTIFICATE", caDER)
+		writePEM(caKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(caKey))
+		_ = os.Chmod(caKeyPath, 0600)
+		log.Printf("[genca] 已签发 CA: %s (有效期至 %s)", caCrtPath, caNotAfter.Format("2006-01-02"))
+	}
+
+	if needLeaf {
+		// --- 2) 生成叶子证书 (CA 签发, 含 SAN) ---
+		if days := int(leafNotAfter.Sub(time.Now().Add(-time.Hour)).Hours() / 24); days > iOSMaxLeafDays {
+			log.Fatalf("[genca] 叶子有效期 %d 天超过 iOS 硬性上限 %d 天, 请调小 -leaf-days", days, iOSMaxLeafDays)
+		}
+		leafDER, leafKey, err = newLeafCert(caCert, caKey, *leafCN, sans, leafIPs, leafNotAfter)
+		if err != nil {
+			log.Fatalf("签发叶子证书失败: %v", err)
+		}
+
+		// --- 3) 写盘 ---
+		writePEM(leafCrtPath, "CERTIFICATE", leafDER)
+		writePEM(leafKeyPath, "RSA PRIVATE KEY", x509.MarshalPKCS1PrivateKey(leafKey))
+		_ = os.Chmod(leafKeyPath, 0600)
+		log.Printf("[genca] 已签发叶子证书: %s SAN=%v 有效期至 %s",
+			leafCrtPath, sans, leafNotAfter.Format("2006-01-02"))
+		if caLoaded {
+			log.Printf("[genca] 沿用已信任的 CA, 仅重签叶子 —— iPhone 端描述文件无需重装")
+		}
+	}
+
+	// --- 3.5) 自动迁移: LAN IP 换网段后清掉旧描述文件 ---
+	// 初始 License 条款等 payload 内容无关紧要, 关键是 ServerCertificateIssuer 里写死的 LAN IP。
+	// 换网段后若不清理, 用户会下到「看起来一样、旧症状照旧」的残留文件, 陷入循环。
+	// 用服务器 CA 指纹做旁观。
+	if *localIP != "" {
+		migrateDir := filepath.Join(*wwwDir, "wlocop")
+		migratePort := "80"
+		if p := os.Getenv("WLOCOP_MIGRATE_PORT"); p != "" {
+			migratePort = p
+		}
+		fp := caFingerprint(caDER)
+		if err := migrateStaleMobileconfig(migrateDir, migratePort, fp); err != nil {
+			log.Printf("[genca] 迁移旧描述文件失败(不影响本次安装): %v", err)
+		}
+	}
 
 	// --- 4) 生成 iOS 一键安装 mobileconfig (内嵌 CA) ---
-	if err := writeMobileConfig(*wwwDir, caDER); err != nil {
+	if err := writeMobileConfig(*wwwDir, caDER, *serverIP); err != nil {
 		log.Printf("[genca] 生成 mobileconfig 失败(可忽略, 手动装 CA 亦可): %v", err)
 	} else {
 		log.Printf("[genca] 已生成 iOS 安装档: %s/wlocop-ca.mobileconfig", *wwwDir)
 	}
+}
+
+// newCAKeyPair 签发根 CA。
+// 字段对齐 iOS 的硬性信任规则:
+//   - requires RCT (roots are not affected by the 398/825 policy) —— 所以 CA 长期有效是允许的
+//     (参考实现 OpenHRTT/wloc 的 generate_apple_wloc_p12.sh 里 Root CA 也是 -days 3650);
+//   - 但 leaf 必须 <= 825 天 (见 newLeafCert)。
+// basicConstraints / keyUsage / SKI+AKI 必须与标准 CA 一致, 否则 iOS 会拒绝建链。
+func newCAKeyPair(notAfter time.Time) ([]byte, *x509.Certificate, *rsa.PrivateKey, error) {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ski, err := computeSKI(&k.PublicKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "wlocop Root CA", Organization: []string{"wlocop"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+		// 对齐参考实现: keyUsage = critical, digitalSignature, keyCertSign, cRLSign
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		SubjectKeyId:          ski,
+		AuthorityKeyId:        ski,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &k.PublicKey, k)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return der, cert, k, nil
+}
+
+// iOS 硬性规则: TLS server certificate 的有效期必须 <= 825 天。
+// 超期不会报 alert, 而是收到证书后立刻断链 —— 服务端只能看到 "EOF", 极难排查。
+const iOSMaxLeafDays = 825
+
+// newLeafCert 用 CA 签一张服务端叶子证书。
+// 关键约束:
+//   - NotAfter-NotBefore <= 825 天 (iOS 硬性限制, 超了连alert都没有直接断链)
+//   - basicConstraints = critical, CA:false (参考实现显式声明, 缺失会被部分策略拒绝)
+//   - extendedKeyUsage = serverAuth
+//   - RSA >= 2048 位 + SHA256 签名
+func newLeafCert(caCert *x509.Certificate, caKey *rsa.PrivateKey, cn string, sans []string, ips []net.IP, notAfter time.Time) ([]byte, *rsa.PrivateKey, error) {
+	k, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return nil, nil, err
+	}
+	ski, err := computeSKI(&k.PublicKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().Unix()),
+		Subject:      pkix.Name{CommonName: cn, Organization: []string{"wlocop"}},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     sans,
+		// iOS IKEv2 会校验证书 SAN 是否与 VPN RemoteAddress 匹配;
+		// mobileconfig 里 RemoteAddress 写的是 LAN IP, 故必须带上对应 IP SAN,
+		// 否则 iPhone 连接时报服务器证书不可信。
+		IPAddresses:           ips,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		SubjectKeyId:          ski,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+	if err != nil {
+		return nil, nil, err
+	}
+	return der, k, nil
+}
+
+// computeSKI 与 OpenSSL 的 subjectKeyIdentifier=hash 一致: SHA-1(pubkey SubjectPublicKey BIT STRING)。
+func computeSKI(pub *rsa.PublicKey) ([]byte, error) {
+	der, err := x509.MarshalPKIXPublicKey(pub)
+	if err != nil {
+		return nil, err
+	}
+	var spki struct {
+		Algo pkix.AlgorithmIdentifier
+		Bits asn1.BitString
+	}
+	if _, err := asn1.Unmarshal(der, &spki); err != nil {
+		return nil, err
+	}
+	sum := sha1.Sum(spki.Bits.Bytes)
+	return sum[:], nil
+}
+
+// loadExistingCertKey 读回已有的 PEM 证书与 PKCS1 私钥, 供 genca -reuse / -leaf-only 幂等复用。
+// 任一步失败都返回 error, 调用方据此回退到重新签发。
+func loadExistingCertKey(crtPath, keyPath string) ([]byte, *x509.Certificate, *rsa.PrivateKey, error) {
+	crtPEM, err := os.ReadFile(crtPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	crtBlk, _ := pem.Decode(crtPEM)
+	if crtBlk == nil {
+		return nil, nil, nil, fmt.Errorf("%s 不是合法 PEM", crtPath)
+	}
+	cert, err := x509.ParseCertificate(crtBlk.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyPEM, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	keyBlk, _ := pem.Decode(keyPEM)
+	if keyBlk == nil {
+		return nil, nil, nil, fmt.Errorf("%s 不是合法 PEM", keyPath)
+	}
+	key, err := x509.ParsePKCS1PrivateKey(keyBlk.Bytes)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return crtBlk.Bytes, cert, key, nil
 }
 
 func writePEM(path, typ string, der []byte) {
@@ -591,11 +1212,158 @@ func writePEM(path, typ string, der []byte) {
 	}
 }
 
+// checkLeafCompliance 校验现有叶子证书是否满足 iOS 的硬性信任规则。
+// 返回非 nil 表示不合规, 调用方据此重签。这里每一条都对应一个已经踩过的坑:
+//
+//  1. 有效期 <= 825 天 —— 超了 iOS 收到证书后【直接断链且不发 TLS alert】, 服务端只能
+//     看到 "EOF", 而 Safari 还能手动继续, 极易误判成"CA 没信任"。
+//  2. SAN 必须覆盖请求的域名 —— 少了也会同样表现为无 alert 断链。
+//  3. IP SAN 必须覆盖 IKEv2 的 RemoteAddress —— 少了 VPN 连不上(与 WLOC 是两条独立链路)。
+//  4. EKU 必须含 serverAuth / basicConstraints CA:FALSE —— iOS 的部分策略会校验。
+func checkLeafCompliance(leaf *x509.Certificate, sans []string, ips []net.IP) error {
+	now := time.Now()
+	if leaf.NotAfter.Before(now) {
+		return fmt.Errorf("证书已过期 (%s)", leaf.NotAfter.Format("2006-01-02"))
+	}
+	if days := int(leaf.NotAfter.Sub(leaf.NotBefore).Hours() / 24); days > iOSMaxLeafDays {
+		return fmt.Errorf("有效期 %d 天超过 iOS 上限 %d 天", days, iOSMaxLeafDays)
+	}
+	names := map[string]bool{}
+	for _, n := range leaf.DNSNames {
+		names[n] = true
+	}
+	for _, want := range sans {
+		if !names[want] {
+			return fmt.Errorf("SAN 缺少域名 %s", want)
+		}
+	}
+	for _, want := range ips {
+		found := false
+		for _, have := range leaf.IPAddresses {
+			if have.Equal(want) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("SAN 缺少 IP %s (IKEv2 需要匹配 RemoteAddress)", want)
+		}
+	}
+	hasServerAuth := false
+	for _, eku := range leaf.ExtKeyUsage {
+		if eku == x509.ExtKeyUsageServerAuth {
+			hasServerAuth = true
+		}
+	}
+	if !hasServerAuth {
+		return fmt.Errorf("EKU 缺少 serverAuth")
+	}
+	if leaf.IsCA {
+		return fmt.Errorf("basicConstraints 不能是 CA:TRUE")
+	}
+	if leaf.PublicKeyAlgorithm != x509.RSA {
+		return fmt.Errorf("密钥算法应为 RSA")
+	}
+	if rsaPub, ok := leaf.PublicKey.(*rsa.PublicKey); ok && rsaPub.N.BitLen() < 2048 {
+		return fmt.Errorf("RSA 密钥长度 %d 位不足 2048 位", rsaPub.N.BitLen())
+	}
+	return nil
+}
+
+// caFingerprint 返回 DER 的 SHA-256 指纹, 格式 "ab:cd:ef:..."。用于安装页展示,
+// 让用户在 iPhone 上肉眼确认装的就是本机 CA, 而不是残留/伪造文件。
+func caFingerprint(caDER []byte) string {
+	sum := sha256.Sum256(caDER)
+	var b strings.Builder
+	for i, v := range sum {
+		if i > 0 {
+			b.WriteByte(':')
+		}
+		b.WriteString(hex.EncodeToString([]byte{v}))
+	}
+	return b.String()
+}
+
+// migrateStaleMobileconfig 清理历史遗留的 /www/wlocop/<port>/wlocop-ca.mobileconfig。
+//
+// 为什么必须要清: 早期版本按 uhttpd 监听端口分目录存放描述文件。用户换网段后路由器
+// 端口可能变化, 而旧 IP 对新 IP 段是不可达的, 且内容相同难辨新旧, 于是 Safari 可能
+// 拿到旧版(证书 IP SAN 与当前 LAN 不匹配), 用户看到的是同一个 URL 却永远是旧版本。
+// 清掉旧IP专属文件并留下引导页, 用户安装时就必然下载到当前有效的版本。
+func migrateStaleMobileconfig(dir, excludePort, fingerprint string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil // 新版本自带目录, 没有历史残留很正常
+		}
+		return err
+	}
+	guide := mobileconfigGuideHTML(excludePort, fingerprint)
+	removed := 0
+	for _, e := range entries {
+		if !e.IsDir() || e.Name() == excludePort {
+			continue
+		}
+		old := filepath.Join(dir, e.Name(), "wlocop-ca.mobileconfig")
+		if _, err := os.Stat(old); err != nil {
+			continue
+		}
+		if err := os.Remove(old); err != nil {
+			log.Printf("[genca] 迁移: 删除 %s 失败: %v", old, err)
+			continue
+		}
+		removed++
+		log.Printf("[genca] 迁移: 已删除旧端口 %s 的残留描述文件 %s", e.Name(), old)
+		// 原位置留一张引导页: 明确告知旧 URL 已失效, 并指向当前有效地址。
+		if err := os.WriteFile(filepath.Join(dir, e.Name(), "index.html"), []byte(guide), 0644); err != nil {
+			log.Printf("[genca] 迁移: 写入引导页失败: %v", err)
+		}
+	}
+	if removed > 0 {
+		log.Printf("[genca] 迁移: 共清理 %d 个历史端口的描述文件", removed)
+	}
+	return nil
+}
+
+// mobileconfigGuideHTML 生成引导页内容
+func mobileconfigGuideHTML(port, fingerprint string) string {
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>wlocop 描述文件地址已更新</title>
+<style>
+body{font-family:-apple-system,sans-serif;max-width:32rem;margin:2rem auto;padding:0 1rem;line-height:1.6}
+.box{background:#fff3cd;border:1px solid #ffc107;border-radius:8px;padding:1rem}
+code{background:#f1f1f1;padding:.15rem .4rem;border-radius:4px;word-break:break-all}
+.btn{display:inline-block;background:#007aff;color:#fff;padding:.7rem 1.2rem;
+    border-radius:8px;text-decoration:none;font-weight:600}
+</style></head><body>
+<h2>请安装新版描述文件</h2>
+<div class="box"><strong>旧地址已失效</strong>，请直接安装当前版本。</div>
+<p>CA 指纹（安装前请核对）：<br><code>%s</code></p>
+<p><a class="btn" href="/wlocop/%s/wlocop-ca.mobileconfig">安装当前版本</a></p>
+</body></html>`, fingerprint, port)
+}
+
 // writeMobileConfig 生成 Apple 配置描述文件, 内嵌 CA 证书, 供 iPhone Safari 一键安装。
-func writeMobileConfig(wwwDir string, caDER []byte) error {
+//
+// ⚠️ 坑: 下面 plist 模板里 %s 的**出现顺序**是
+//     data(caDER) → CA payload UUID → vpnPayload → 根 PayloadUUID
+//   而 vpnPayload 又是一个多行的 <dict> 块。一旦实参顺序写错, vpnPayload 会被
+//   拼进某个 <string>...</string> 里, 产出结构非法的 plist —— iOS 安装时只会笼统
+//   报「描述文件安装失败」, 很难排查。改动模板或增删 key 时必须同步核对顺序。
+func writeMobileConfig(wwwDir string, caDER []byte, serverIP string) error {
 	_ = os.MkdirAll(wwwDir, 0755)
-	uuid1 := randUUID()
-	uuid2 := randUUID()
+	uuid1 := randUUID()  // CA payload UUID（VPN payload 通过 PayloadCertificateUUID 引用它）
+	uuid2 := randUUID()  // 根 Configuration payload UUID
+	vpnUUID := randUUID()
+	// 把 CA payload 的 UUID 关联到 VPN payload: iOS 用这份 CA 验证 IKEv2 服务器证书,
+	// 避免连接时弹「服务器证书不受信任」。
+	// 不再把 CA payload 的 UUID 绑到 VPN payload(PayloadCertificateUUID=None):
+	// 与参考实现 wloc8 一致。去掉绑定后, iOS 校验 IKEv2 服务器证书时改走系统信任库,
+	// 因此 wlocop Root CA 必须在「设置→通用→关于本机→证书信任设置」里设为完全信任。
+	// (这恰好也是 locationd 信任假证书的前提, 去掉绑定逼出了正确终态。)
+	vpnPayload := fmt.Sprintf(vpnPayloadFmt, vpnUUID, serverIP, serverIP)
 	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -620,6 +1388,7 @@ func writeMobileConfig(wwwDir string, caDER []byte) error {
 			<key>PayloadVersion</key>
 			<integer>1</integer>
 		</dict>
+		%s
 	</array>
 	<key>PayloadDisplayName</key>
 	<string>wlocop Root CA</string>
@@ -635,10 +1404,85 @@ func writeMobileConfig(wwwDir string, caDER []byte) error {
 	<integer>1</integer>
 </dict>
 </plist>
-`, b64(caDER), uuid1, uuid2)
+`, b64(caDER), uuid1, vpnPayload, uuid2)
 	out := wwwDir + "/wlocop-ca.mobileconfig"
 	return os.WriteFile(out, []byte(plist), 0644)
 }
+
+// vpnPayloadFmt: iOS IKEv2 VPN payload (原生 VPN, 无需 App)。
+// 插入 mobileconfig 的 PayloadContent 数组, 与 CA payload 并列。
+// 占位符顺序: %s=PayloadUUID, %s=RemoteAddress(路由器 LAN IP), %s=RemoteIdentifier(同)。
+// ⚠️ 不再含 PayloadCertificateUUID: IKEv2 服务器证书校验改走系统信任库,
+//    故 wlocop Root CA 必须设为「完全信任」(见上方 writeMobileConfig 注释)。
+// 仅当 DNS 匹配 gs-loc.apple.com/gs-loc-cn.apple.com 时按需连接(OnDemand), 其他流量不走 VPN。
+// 兜底规则用 Ignore 而非 Disconnect: 后者会在用户手动连上 VPN 后又被自动断开,
+// Ignore 表示"不匹配时不改变当前连接状态", 便于手动保持常连。
+// ExtendedAuthEnabled=true 是 EAP 认证的必需开关: 缺失时 iOS 不套用 EAP 账号密码,
+// 而在安装/连接阶段弹出"输入共享密钥"输入框, 表现为 VPN 连不上。
+// ⚠️ 第二处坑: EAP 账号密码必须放在 IKEv2 dict 下的 AuthName / AuthPassword,
+//    不能写成 EAP 子字典里的 Username / Password —— EAP dict 的合法键只有
+//    NumberOfAuthenticationAttempts / TTLSInnerAuthentication / OuterIdentity,
+//    其他键 Apple 一律忽略。写成 EAP.Username 时 Apple 拿不到凭据, 于是 iOS 在
+//    安装描述文件时就反过来弹「输入用户名和密码」要求用户现填。
+//    PromptForPassword=false 显式关闭该弹窗。
+const vpnPayloadFmt = `	<dict>
+		<key>PayloadType</key>
+		<string>com.apple.vpn.managed</string>
+		<key>PayloadIdentifier</key>
+		<string>com.wlocop.vpn</string>
+		<key>PayloadUUID</key>
+		<string>%s</string>
+		<key>PayloadDisplayName</key>
+		<string>wlocop VPN</string>
+		<key>PayloadVersion</key>
+		<integer>1</integer>
+		<key>UserDefinedName</key>
+		<string>wlocop VPN</string>
+		<key>VPNType</key>
+		<string>IKEv2</string>
+		<key>IncludeAllNetworks</key>
+		<false/>
+		<key>IKEv2</key>
+		<dict>
+			<key>RemoteAddress</key>
+			<string>%s</string>
+			<key>RemoteIdentifier</key>
+			<string>%s</string>
+			<key>LocalIdentifier</key>
+			<string>wlocop</string>
+			<key>AuthenticationMethod</key>
+			<string>None</string>
+			<key>ExtendedAuthEnabled</key>
+			<true/>
+			<key>AuthName</key>
+			<string>wlocop</string>
+			<key>AuthPassword</key>
+			<string>wlocop</string>
+			<key>PromptForPassword</key>
+			<false/>
+			<key>DeadPeerDetectionRate</key>
+			<string>Medium</string>
+			<key>OnDemandEnabled</key>
+			<integer>1</integer>
+			<key>OnDemandRules</key>
+			<array>
+				<dict>
+					<key>Action</key>
+					<string>Connect</string>
+					<key>DNSDomainMatch</key>
+					<array>
+						<string>gs-loc.apple.com</string>
+						<string>gs-loc-cn.apple.com</string>
+					</array>
+				</dict>
+				<dict>
+					<key>Action</key>
+					<string>Ignore</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+`
 
 func b64(b []byte) string {
 	const enc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -705,6 +1549,8 @@ func parseInt(s string) *int {
 }
 
 func intPtr(i int) *int { return &i }
+
+func float64Ptr(f float64) *float64 { return &f }
 
 func checkToken(r *http.Request, token string) bool {
 	if token == "" {

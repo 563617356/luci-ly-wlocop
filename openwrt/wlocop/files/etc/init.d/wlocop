@@ -8,6 +8,19 @@ NAME=wlocop
 PROG=/usr/bin/wlocop
 CERTDIR=/etc/wlocop
 
+# 网络环境自发现: LAN/WAN IP、LAN 网桥、无冲突 VIP、隧道池全部运行时探测。
+# 详见 /usr/lib/wlocop/env.sh (1.1.02 起, 不再写死任何路由器地址)。
+LIB=/usr/lib/wlocop/env.sh
+[ -f "$LIB" ] && . "$LIB"
+# 兜底: 老版本包只升级了 init.d 而没有 env.sh 时也不至于起不来
+if ! command -v wloc_vip >/dev/null 2>&1; then
+	wloc_env_sync() { :; }
+	wloc_vip() { local v; v=$(uci -q get wlocop.@wlocop[0].vip); [ -z "$v" ] && v='10.7.0.1'; printf '%s/32\n' "${v%%/*}"; }
+	wloc_vip_dev() { local d; d=$(uci -q get wlocop.@wlocop[0].vip_dev); [ -z "$d" ] && d='br-lan'; printf '%s\n' "$d"; }
+	wloc_vpn_server() { local v; v=$(uci -q get wlocop.@wlocop[0].vpn_server); [ -z "$v" ] && v=$(uci -q get network.lan.ipaddr); printf '%s\n' "${v%%/*}"; }
+	wloc_lan_ip() { local v; v=$(uci -q get network.lan.ipaddr); printf '%s\n' "${v%%/*}"; }
+fi
+
 get_conf() {
 	config_load "$NAME"
 	config_get ENABLED  "$NAME" enabled      '1'
@@ -18,8 +31,9 @@ get_conf() {
 	config_get UPDNS    "$NAME" upstream_dns  '1.1.1.1:53'
 	config_get ADMLIST  "$NAME" admin_listen  '127.0.0.1:8080'
 	config_get ADMTOKEN "$NAME" admin_token   ''
-	config_get VIP      "$NAME" vip           '10.7.0.1/32'
-	config_get VIPDEV   "$NAME" vip_dev       'br-lan'
+	# vip / vip_dev 由 env.sh 解析 (UCI 里 auto 或留空时自动探测)
+	VIP=$(wloc_vip)
+	VIPDEV=$(wloc_vip_dev "${VIP%%/*}")
 }
 
 # 每次启动都跑一次 genca(内部自判断是否需要重新生成 / 迁移), 负责:
@@ -32,14 +46,13 @@ get_conf() {
 ensure_certs() {
 	mkdir -p "$CERTDIR"
 
-	# 当前 LAN IP 与 uhttpd 实际监听端口, 交给 genca 做残留识别
-	local LANIP UPORT
-	# 注意: 部分固件的 network.lan.ipaddr 会带掩码写成 "192.168.5.2/24",
-	# 必须剥掉 /xx 才能用作 IP SAN, 否则叶子证书会静默丢掉 IP SAN、IKEv2 连不上。
-	LANIP=$(uci -q get network.lan.ipaddr)
-	LANIP=${LANIP%%/*}
-	[ -z "$LANIP" ] && LANIP=$(ip -4 addr show dev br-lan 2>/dev/null \
-		| sed -n 's#.*inet \([0-9.]*\)/.*#\1#p' | head -1)
+	local LANIP UPORT VPNSRV
+	# -local-ip: 当前 LAN IP, 供 genca 识别"IP 变了要清理旧描述文件"。
+	# -server  : IKEv2 RemoteAddress, 自适应取 LAN IP 或 (配置时) WAN IP / 固定域名。
+	#            这个值同时会写进叶子证书的 IP SAN, iOS 校验 VPN 服务端要用。
+	LANIP=$(wloc_lan_ip)
+	VPNSRV=$(wloc_vpn_server)
+	[ -z "$VPNSRV" ] && VPNSRV="$LANIP"
 	UPORT=$(uci -q get uhttpd.main.listen_http | head -1)
 	[ -z "$UPORT" ] && UPORT='80'
 
@@ -51,9 +64,9 @@ ensure_certs() {
 		return 0
 	fi
 
-	logger -t "$NAME" "校验证书/描述文件 (lan=$LANIP port=$UPORT) ..."
+	logger -t "$NAME" "校验证书/描述文件 (lan=$LANIP vpn=$VPNSRV port=$UPORT) ..."
 	WLOCOP_MIGRATE_PORT="$UPORT" "$PROG" genca -out "$CERTDIR" -www /www \
-		-server "$LANIP" -local-ip "$LANIP" -leaf-days 800 2>&1 \
+		-server "$VPNSRV" -local-ip "$LANIP" -leaf-days 800 2>&1 \
 		| while read -r line; do logger -t "$NAME" "$line"; done
 	return 0
 }
@@ -80,6 +93,10 @@ start_service() {
 		logger -t "$NAME" "服务已禁用 (enabled=0)"
 		return 1
 	}
+	# 自适应同步: dnsmasq 静态劫持 -> VIP、firewall 放行 VIP:443、
+	# swanctl 的 id/dns/local_ts/addrs 跟随当前 LAN/WAN/VIP。
+	# 幂等且只 reload 不 restart, 与 OpenClash 串联 DNS 链兼容。
+	wloc_env_sync
 	ensure_certs || {
 		logger -t "$NAME" "证书生成失败, 无法启动"
 		return 1
@@ -98,7 +115,7 @@ start_service() {
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
-	logger -t "$NAME" "已启动: listen=$LISTEN upstream=$UPDNS vip=$VIP"
+	logger -t "$NAME" "已启动: listen=$LISTEN upstream=$UPDNS vip=$VIP dev=$VIPDEV"
 }
 
 stop_service() {

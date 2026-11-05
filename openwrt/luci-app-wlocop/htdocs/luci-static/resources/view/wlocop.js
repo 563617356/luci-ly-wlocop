@@ -75,13 +75,21 @@ return view.extend({
 			runCmd('/usr/bin/pgrep', ['-f', '/usr/bin/wlocop']),
 			runCmd('/usr/bin/pgrep', ['charon']),
 			runCmd('/sbin/logread', ['-e', 'wlocop']),
-			fs.stat('/etc/wlocop/ca.crt').catch(function () { return null; })
+			fs.stat('/etc/wlocop/ca.crt').catch(function () { return null; }),
+			runCmd('/usr/bin/wlocop-env', ['show'])
 		]);
 	},
 
 	render: function (data) {
 		var coord = parseCoord(text(data[1]));
 		var self = this;
+
+		// wlocop-env show 的自适应探测结果 (key=value, 一行一项)
+		var env = {};
+		outLines(data[6]).forEach(function (l) {
+			var i = l.indexOf('=');
+			if (i > 0) env[l.slice(0, i)] = l.slice(i + 1);
+		});
 
 		// ---------- 1) 服务配置 (UCI) ----------
 		var m = new form.Map('wlocop', _('WLOC 虚拟定位'));
@@ -99,7 +107,7 @@ return view.extend({
 		svc.option(form.Value, 'admin_token', _('管理 API 令牌'),
 			_('留空则管理 API 不校验 (仅建议配合 127.0.0.1 监听)'));
 		svc.option(form.Value, 'vpn_server', _('VPN 服务端地址 (IKEv2)'),
-			_('本机 LAN IP, 写入 iOS 描述文件。改了 LAN IP 必须重新生成描述文件, 否则 iPhone VPN 连不上'));
+			_('留空或 auto = 自动取当前 LAN IP (换路由器 / 换网段自动跟随); 填 wan = 取 WAN IP (iPhone 接在上级路由器 WiFi 时用); 也可填固定 IP 或域名。改动后需「重新生成描述文件」'));
 
 		// ---------- 2) 运行状态 ----------
 		var wlocopRunning = outLines(data[2]).length > 0;
@@ -257,6 +265,8 @@ return view.extend({
 		var host = (window.location && window.location.hostname) ? window.location.hostname : '';
 		var profileURL = 'http://' + host + '/wlocop-ca.mobileconfig';
 		var vpnServer = uci.get('wlocop', '@wlocop[0]', 'vpn_server') || '';
+		// env.vpn_server 是已解析后的真实地址 (即使 UCI 里写的是 auto / wan)
+		var vpnEffective = env.vpn_server || vpnServer || '(未探测到)';
 
 		function reissue(mode) {
 			profileMsg.textContent = _('处理中…');
@@ -271,7 +281,7 @@ return view.extend({
 			kvRow(_('描述文件下载地址'), E('span', {}, [
 				E('a', { 'href': profileURL, 'target': '_blank', 'rel': 'noreferrer' }, [ profileURL ])
 			])),
-			kvRow(_('VPN 服务端'), E('span', {}, [ String(vpnServer || '(未配置, 将取 LAN IP)') ])),
+			kvRow(_('VPN 服务端 (实际生效)'), E('span', {}, [ String(vpnEffective) ])),
 			kvRow(_('VPN 账号'), E('span', {}, [ 'wlocop / wlocop（已内嵌到描述文件, 无需手输）' ])),
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function () { reissue('profile'); } },
@@ -289,6 +299,26 @@ return view.extend({
 				_('该机制依赖 Apple 尚未封堵的行为, 仅 iOS ≤ 27 beta5 有效, 后续版本失效属正常。')
 			])
 		], _('「重新生成描述文件」沿用现有证书, iPhone 已信任则无需重装; 「重新签发 CA」会让旧根证书失效'));
+
+		// ---------- 4.5) 自适应网络参数 (1.1.02) ----------
+		function envLine(k, v) {
+			return E('div', {}, [ E('strong', {}, [ k + ': ' ]), String(v || '-') ]);
+		}
+		var envPanel = panel(_('自适应网络参数'), [
+			kvRow(_('自动探测结果'), E('div', { 'style': 'line-height:1.8;font-family:monospace;font-size:12px' }, [
+				envLine('LAN IP', env.lan_ip),
+				envLine('LAN 网桥', env.lan_dev),
+				envLine('WAN IP', env.wan_ip),
+				envLine('隧道 VIP', env.vip),
+				envLine('VIP 挂载设备', env.vip_dev),
+				envLine('隧道地址池', env.tunnel_pool),
+				envLine('gs-loc 劫持到', env.gs_loc_address),
+				envLine('探测库版本', env.lib_ver)
+			])),
+			E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				_('这些值每次启动 wlocop 都会重新探测并同步到 dnsmasq / firewall / swanctl, 换 LAN 网段、换网桥、换后台 IP 都无需手改。需要立即生效可执行 wlocop-env sync。')
+			])
+		], _('UCI 里把 vip / vip_dev / vpn_server 留空或填 auto 即启用自适应; 填具体值则固定。'));
 
 		// ---------- 5) 运行日志 ----------
 		var logBox = E('textarea', {
@@ -313,7 +343,7 @@ return view.extend({
 		// String() 成 "[Anonymous22Class] { ... }" 的类源码显示在页面上,
 		// 而且 UCI 表单压根没渲染出来（Save & Apply 也就成了空操作）。
 		return m.render().then(function (mapEl) {
-			return [ mapEl, statusPanel, coordPanel, profilePanel, logPanel ];
+			return [ mapEl, statusPanel, coordPanel, profilePanel, envPanel, logPanel ];
 		});
 	}
 });

@@ -1,28 +1,28 @@
 #!/bin/sh
-# wlocop 首次启动默认配置:
-#   1) 启用服务
-#   2) 把 gs-loc.apple.com / gs-loc-cn.apple.com 劫持到路由器 LAN IP
-#      (iPhone 对这些域名的请求被导向本机 wlocop:443 做 TLS MITM)
-#   3) 重启 dnsmasq 使劫持生效
-# 注意: 仅劫持这两个域名, 不影响其它 HTTPS 流量。
+# wlocop 首次启动 / 在线安装时的幂等默认配置。
+#
+# 只写 UCI, 绝不重启任何服务 —— 这是 1.1.02 修掉的关键坑:
+# 旧版这里会 /etc/init.d/dnsmasq restart, 在有 OpenClash 的固件上
+# 会打断 "dnsmasq(53) -> clash(7874)" 串联 DNS 链, 导致整机断网。
+# 首次开机时各服务本来就还没起, 后续会自然读到这份新配置;
+# 在线安装则由 init.d/wlocop 启动时调用 wlocop-env sync 做 reload。
+#
+# 所有 LAN/WAN IP、网桥名、VIP、隧道池都由 /usr/lib/wlocop/env.sh 运行时探测,
+# 本脚本不写死任何地址, 换路由器、换网段、换后台 IP 都不用改。
 
-NAME=wlocop
+LIB=/usr/lib/wlocop/env.sh
+[ -f "$LIB" ] || exit 0
+. "$LIB"
 
-# 取 LAN IP (兜底 192.168.1.1)
-LAN_IP=$(uci -q get network.lan.ipaddr)
-[ -z "$LAN_IP" ] && LAN_IP="192.168.1.1"
+# 确保 UCI 段存在 (config/wlocop 已随包安装, 这里只兜底)
+if ! uci -q get wlocop.@wlocop[0] >/dev/null 2>&1; then
+	uci -q set wlocop.wlocop=wlocop
+fi
+uci -q set wlocop.@wlocop[0].enabled='1'
+uci -q commit wlocop
 
-# 启用服务
-uci -q set "$NAME".@$NAME[0].enabled='1' 2>/dev/null || \
-	uci -q set "$NAME.$NAME.enabled='1'"
-uci -q commit "$NAME"
-
-# dnsmasq 劫持 (先去重再加, 幂等, 重刷不堆叠)
-uci -q del_list dhcp.@dnsmasq[0].address="/gs-loc.apple.com/$LAN_IP" 2>/dev/null
-uci -q del_list dhcp.@dnsmasq[0].address="/gs-loc-cn.apple.com/$LAN_IP" 2>/dev/null
-uci -q add_list dhcp.@dnsmasq[0].address="/gs-loc.apple.com/$LAN_IP"
-uci -q add_list dhcp.@dnsmasq[0].address="/gs-loc-cn.apple.com/$LAN_IP"
-uci -q commit dhcp
-/etc/init.d/dnsmasq restart 2>/dev/null
+# 探测并写入 dnsmasq 静态劫持 / firewall 放行 / swanctl IP。
+# --boot: 只写配置, 不 reload 服务。
+wloc_env_sync --boot
 
 exit 0

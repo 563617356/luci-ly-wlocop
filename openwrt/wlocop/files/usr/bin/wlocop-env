@@ -1,0 +1,33 @@
+#!/bin/sh
+# wlocop-env — 查看 / 同步 wlocop 的自适应网络参数
+#
+#   wlocop-env show            打印探测结果 (只读, 诊断用)
+#   wlocop-env sync           幂等应用: dnsmasq 劫持 / firewall 放行 / swanctl IP
+#   wlocop-env sync --boot    只写 UCI, 不 reload 服务 (供 uci-defaults 调用)
+#   wlocop-env vip | vpn-server | lan-ip | wan-ip | pool
+#
+# 换 LAN 网段、换网桥名、上级路由改 IP 后, 重启 wlocop 即自动跟随;
+# 也可手动执行 wlocop-env sync 立即生效。
+
+LIB=/usr/lib/wlocop/env.sh
+if [ ! -f "$LIB" ]; then
+	echo "wlocop-env: 缺少 $LIB" >&2
+	exit 1
+fi
+. "$LIB"
+
+case "${1:-show}" in
+	show)       wloc_env_dump ;;
+	sync)       shift; wloc_env_sync "${1:-}"; echo 'OK: 已同步 (详情: logread -e wlocop-env)' ;;
+	vip)        wloc_vip ;;
+	vpn-server) wloc_vpn_server ;;
+	lan-ip)     wloc_lan_ip ;;
+	wan-ip)     wloc_wan_ip ;;
+	pool)       wloc_pool_subnet ;;
+	-h|--help|help)
+		echo '用法: wlocop-env [show|sync [--boot]|vip|vpn-server|lan-ip|wan-ip|pool]' ;;
+	*)
+		echo "wlocop-env: 未知子命令 $1" >&2
+		echo '用法: wlocop-env [show|sync [--boot]|vip|vpn-server|lan-ip|wan-ip|pool]' >&2
+		exit 1 ;;
+esac

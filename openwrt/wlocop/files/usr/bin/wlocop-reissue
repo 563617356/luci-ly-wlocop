@@ -9,33 +9,39 @@
 #                            下载安装描述文件并再次开启完全信任。
 #
 # LuCI 界面通过 rpcd file.exec 调用本脚本。
+# 1.1.02 起所有地址交给 /usr/lib/wlocop/env.sh 自适应, 不再写死 192.168.5.2。
 
 set -e
 
 MODE="${1:-profile}"
 
-# VPN 服务端地址: 优先 UCI, 否则取 LAN IP
-VPN_SERVER="$(uci -q get wlocop.@wlocop[0].vpn_server || true)"
-if [ -z "$VPN_SERVER" ]; then
-	VPN_SERVER="$(uci -q get network.lan.ipaddr | cut -d/ -f1 || true)"
+LIB=/usr/lib/wlocop/env.sh
+if [ -f "$LIB" ]; then
+	. "$LIB"
+else
+	# 兜底: 只有老版本包时仍可用
+	wloc_vpn_server() { local v; v=$(uci -q get wlocop.@wlocop[0].vpn_server 2>/dev/null || true); [ -z "$v" ] && v=$(uci -q get network.lan.ipaddr 2>/dev/null || true); printf '%s\n' "${v%%/*}"; }
+	wloc_vip() { printf '%s\n' '10.7.0.1/32'; }
+	wloc_pool_subnet() { printf '%s\n' '10.0.0.0/24'; }
+	wloc_sync_swanctl() {
+		local f=/etc/swanctl/swanctl.conf
+		[ -f "$f" ] || return 0
+		sed -i "s/\(id = \)[0-9][0-9.]*$/\1$1/" "$f"
+		sed -i "s/\(dns = \).*/\1$1/" "$f"
+		[ -x /usr/sbin/swanctl ] && /usr/sbin/swanctl --load-all >/dev/null 2>&1 || true
+	}
 fi
-[ -n "$VPN_SERVER" ] || VPN_SERVER="192.168.5.2"
 
-# 同步 swanctl.conf 中的 id/dns 到当前 VPN_SERVER。
-# 改 LAN IP 后这两行必须跟随, 否则 IKE 身份与证书 SAN 不匹配 / VPN 客户端 DNS 指错网关。
-# profile 与 ca 两种模式都会调用本函数, 实现「改 IP 一键同步」, 无需再 SSH 手改。
+# VPN 服务端地址: UCI 里留空 / auto 时自动取当前 LAN IP (或配置的 WAN IP)
+VPN_SERVER="$(wloc_vpn_server)"
+[ -n "$VPN_SERVER" ] || { echo '错误: 取不到 VPN 服务端地址' >&2; exit 1; }
+
+# 同步 swanctl.conf 四处地址 (id / dns / local_ts / addrs) 到当前网络。
+# 改 LAN/WAN 网段后这四行必须跟随, 否则 IKE 身份与证书 SAN 不匹配 / VPN 端连错。
+# profile 与 ca 两种模式都会调用, 实现「改 IP 一键同步」。
 sync_swanctl_ip() {
-	local f=/etc/swanctl/swanctl.conf
-	[ -f "$f" ] || return 0
-	cp -f "$f" "$f.bak.$(date +%s)" 2>/dev/null || true
-	# 仅替换 IP 形态的 id 行(id = wlocop 等非 IP 值不受影响)
-	sed -i "s/\(id = \)[0-9][0-9.]*$/\1$VPN_SERVER/" "$f"
-	# pools 段内唯一的 dns 行
-	sed -i "s/\(dns = \).*/\1$VPN_SERVER/" "$f"
-	if [ -x /usr/sbin/swanctl ]; then
-		/usr/sbin/swanctl --load-all >/dev/null 2>&1 || true
-	fi
-	echo "OK: 已同步 swanctl.conf id/dns -> $VPN_SERVER"
+	wloc_sync_swanctl "$VPN_SERVER" "$(wloc_vip)" "$(wloc_pool_subnet)" >/dev/null
+	echo "OK: 已同步 swanctl.conf id/dns/local_ts/addrs -> $VPN_SERVER / $(wloc_vip) / $(wloc_pool_subnet)"
 }
 
 CERT_DIR=/etc/wlocop

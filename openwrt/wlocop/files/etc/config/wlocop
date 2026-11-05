@@ -1,6 +1,6 @@
 config wlocop
 	option enabled '1'
-	# 手机连接的监听地址 (被 dnsmasq 劫持到此处)
+	# 手机连接的监听地址 (被 dnsmasq 劫持到隧道 VIP 后命中本机 443)
 	option listen ':443'
 	# 解析真实 Apple 用的上游 DNS, 必须绕过本机 dnsmasq 劫持, 否则自连
 	option upstream_dns '1.1.1.1:53'
@@ -11,7 +11,20 @@ config wlocop
 	option cert '/etc/wlocop/gs-loc.apple.com.crt'
 	option key '/etc/wlocop/gs-loc.apple.com.key'
 	option settings '/etc/wlocop/settings.json'
-	# IKEv2 VPN 服务端地址 (= 本机 LAN IP), 写入 iOS 描述文件。
-	# 留空时 wlocop-reissue 会自动取 network.lan.ipaddr。
-	# 改这里或改了 LAN IP 后, 需在界面点「重新生成描述文件」, 否则 iPhone 连不上 VPN。
-	option vpn_server '192.168.5.2'
+
+	# ===== 自适应网络参数 (1.1.02 起) =====
+	# 以下四项留空 / auto = 由 /usr/lib/wlocop/env.sh 在每次启动时自动探测,
+	# 不写死任何 LAN/WAN 地址。想固定就填具体值。
+	#
+	# IKEv2 VPN 服务端地址: 写入 iOS 描述文件 + 叶子证书 IP SAN + swanctl id/dns。
+	#   留空 / auto -> 取当前 LAN IP (最常见)
+	#   wan        -> 取当前 WAN IP (iPhone 接在上级路由器 WiFi 时用)
+	#   具体 IP/域名 -> 直接用 (例如有 DDNS 时填域名)
+	option vpn_server ''
+	# vpn_server 留空时的取址偏好: lan (默认) 或 wan
+	option vpn_server_mode 'lan'
+	# 隧道专用 VIP, 必须与 LAN/WAN 直连网段错开, 否则 iOS 不装 utun 路由。
+	#   auto -> 从候选池挑一个不冲突的 (默认 10.7.0.1/32)
+	option vip 'auto'
+	# VIP 挂载设备: auto -> 按 LAN IP 反查真实网桥 (br-lan / br0 / eth0 / lan1 均可)
+	option vip_dev 'auto'

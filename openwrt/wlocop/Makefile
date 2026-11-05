@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wlocop
-PKG_VERSION:=1.1.01
+PKG_VERSION:=1.1.02
 PKG_RELEASE:=1
 PKG_MAINTAINER:=563617356
 PKG_LICENSE:=MIT
@@ -79,6 +79,10 @@ define Package/wlocop/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wlocop $(1)/usr/bin/wlocop
 	# 重新生成描述文件 / 重新签发 CA 的辅助脚本 (LuCI 界面通过 rpcd file.exec 调用)
 	$(INSTALL_BIN) ./files/usr/bin/wlocop-reissue $(1)/usr/bin/wlocop-reissue
+	# 网络环境自发现 CLI + 共享函数库 (init.d / uci-defaults / reissue 都会 source)
+	$(INSTALL_BIN) ./files/usr/bin/wlocop-env $(1)/usr/bin/wlocop-env
+	$(INSTALL_DIR) $(1)/usr/lib/wlocop
+	$(INSTALL_CONF) ./files/usr/lib/wlocop/env.sh $(1)/usr/lib/wlocop/env.sh
 
 	$(INSTALL_DIR) $(1)/etc/wlocop
 	$(INSTALL_DIR) $(1)/etc/config

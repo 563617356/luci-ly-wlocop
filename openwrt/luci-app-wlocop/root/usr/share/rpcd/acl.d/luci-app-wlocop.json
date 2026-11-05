@@ -11,6 +11,7 @@
       "file": {
         "/usr/bin/wlocop": [ "exec" ],
         "/usr/bin/wlocop-reissue": [ "exec" ],
+        "/usr/bin/wlocop-env": [ "exec" ],
         "/etc/init.d/wlocop": [ "exec" ],
         "/usr/sbin/swanctl": [ "exec" ],
         "/usr/bin/pgrep": [ "exec" ],
@@ -30,6 +31,7 @@
       "file": {
         "/usr/bin/wlocop": [ "exec" ],
         "/usr/bin/wlocop-reissue": [ "exec" ],
+        "/usr/bin/wlocop-env": [ "exec" ],
         "/etc/init.d/wlocop": [ "exec" ],
         "/usr/sbin/swanctl": [ "exec" ],
         "/usr/bin/pgrep": [ "exec" ],

@@ -166,6 +166,14 @@ wlocop clear                   # 停用改写并删除持久化文件
 
 实测环境：`ImmortalWrt 25.12-SNAPSHOT`，`aarch64_cortex-a53`（qualcommax/ipq60xx），LAN `192.168.5.2`。
 
+> ⚠️ 下面是 **早期（1.1.0 时代）联调记录**，命令已过时，请勿照抄到带 OpenClash 的固件上：
+> 把 gs-loc 劫持到 **LAN IP** 并 `/etc/init.d/dnsmasq restart` 会打断
+> 「dnsmasq(53) → clash(7874)」串联 DNS 链，实测导致整机断网；而且 `local_ts`
+> 落在 LAN 子网内时 iOS 不装 utun 路由，VPN 永远 0 流量。
+> **当前正确做法**：安装 1.1.02+ 的 ipk，`wlocop-env` 会自动探测 LAN/WAN IP、LAN 网桥，
+> 挑选与直连网段不冲突的 VIP，写 dnsmasq 静态 `address` + firewall 放行，且只 `reload` 不 `restart`。
+> 详见 `DEPLOY.md` §五之二。
+
 手动部署（不装 ipk，直接 scp 预编译二进制）：
 
 ```sh

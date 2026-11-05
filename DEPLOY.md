@@ -14,9 +14,13 @@
 | 固件 | 自编译 ImmortalWrt 25.12，需含 **strongswan** 服务端（见 §一） |
 | iPhone | **iOS ≤ 27 beta5**（Apple 在 27 beta6 封堵了「原生 VPN + 用户 CA 信任 locationd」机制） |
 | wlocop | 已编译的 `wlocop` 二进制（见 §二） |
-| 共存 | OpenClash（fake-ip 模式）已核实不冲突，无需改防火墙 |
+| 共存 | OpenClash（fake-ip 模式）已核实不冲突，靠 **dnsmasq 静态 address + VIP + firewall 放行**（见 §五之二） |
 
 > ⚠️ **iOS 版本是第一道门槛**：若 iPhone 已是 ≥ 27 beta6，加 VPN 也救不活，须走越狱注入系统 CA 或 fork OpenHRTT App。
+>
+> 📌 **本文里的 `192.168.5.2` / `192.168.5.1` / `br-lan` / `10.7.0.1` 全部只是示例**。
+> **1.1.02 起包内所有地址都由 `wlocop-env` 运行时自动探测**，换路由器、换 LAN/WAN 网段、
+> 换网桥名、换后台管理 IP 都无需手改配置；实际值以 `wlocop-env show` 输出为准。见 §五之二。
 
 ---
 
@@ -224,13 +228,21 @@ dnsmasq 劫持（让 gs-loc.apple.com 解析到**隧道 VIP**，见 §五之一�
 ```bash
 uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/10.7.0.1'
 uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/10.7.0.1'
-uci commit dhcp && /etc/init.d/dnsmasq restart
+uci commit dhcp && /etc/init.d/dnsmasq reload
 ```
 
-验证：`nslookup gs-loc.apple.com 192.168.5.2` 应返回 **10.7.0.1**。
+验证：`nslookup gs-loc.apple.com <路由器 IP>` 应返回 **VIP（默认 10.7.0.1）**。
 
-> **与 OpenClash 共存**：已实测 openclash 链首条 `ip daddr @localnetwork return` 会放行目标=本机 `192.168.5.2` 的流量，
-> 因此隧道内 gs-loc→wlocop:443 **不经过 clash**，无需额外防火墙例外。lan 侧 `udp 500/4500` 默认 accept。
+> ⚠️ **只能 `reload`，绝不能 `restart`**：`restart` 会杀掉 dnsmasq 并重建，
+> 在有 OpenClash 的固件上会瞬间打断「客户端 → dnsmasq(53) → clash(7874)」串联 DNS 链，
+> 表现为**整机断网**（1.1.01 及更早版本的 `40_wlocop` 就是这么写的，1.1.02 已修）。
+>
+> **与 OpenClash 共存的实测机制**（192.168.5.1 上逐项核对过，不是靠"本地网络放行"）：
+> ① dnsmasq 用 `list address='/gs-loc.apple.com/10.7.0.1'` 静态应答，配了 `address` 的域名
+> **直接返回、不再转发上游**，所以这两个域名压根不会进 Clash 的 fake-ip 池；
+> ② 串联结构不变：`noresolv=1` + `server=127.0.0.1#7874`，dnsmasq 仍是 LAN 唯一 DNS 入口；
+> ③ `firewall.wlocop_vip` 显式 ACCEPT `VIP:443`，抢在 OpenClash 的 TPROXY / QUIC REJECT 之前
+> （nftables 里该规则 counter 有实际包数）。详见 §五之二。
 
 ---
 
@@ -279,6 +291,18 @@ ip route get 10.7.0.1                        # 应返回: local 10.7.0.1 dev lo 
 | dnsmasq 劫持目标 | `/gs-loc.apple.com/10.7.0.1`、`/gs-loc-cn.apple.com/10.7.0.1` |
 | `/etc/init.d/wlocop` | 启动时自动挂载 VIP（已内置，UCI 项 `wlocop.@wlocop[0].vip` / `vip_dev`） |
 
+**1.1.02 起下面这一整段由 `wlocop-env` 自动完成**（含 VIP 冲突检测、firewall 放行、
+swanctl 四处 IP 同步），不需要手敲：
+
+```bash
+wlocop-env show                     # 先看自动探测出的 LAN/WAN/VIP/隧道池
+wlocop-env sync                     # 幂等写入 + reload (绝不 restart)
+/etc/init.d/wlocop restart          # 挂载 VIP 并按新参数重签/校验证书
+swanctl --terminate --ike wlocop    # 踢掉旧会话, 让 iPhone 用新 TS 重连
+```
+
+如需手工复现（老版本包），等价命令是：
+
 ```bash
 uci set wlocop.@wlocop[0].vip='10.7.0.1/32'
 uci set wlocop.@wlocop[0].vip_dev='br-lan'
@@ -287,10 +311,9 @@ uci commit wlocop
 uci -q del dhcp.@dnsmasq[0].address
 uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/10.7.0.1'
 uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/10.7.0.1'
-uci commit dhcp && /etc/init.d/dnsmasq restart
+uci commit dhcp && /etc/init.d/dnsmasq reload   # 注意是 reload
 
 swanctl --load-all
-swanctl --terminate --ike wlocop    # 踢掉旧会话, 让 iPhone 用新 TS 重连
 ```
 
 > **证书不用改**：TLS 侧用的是主机名 `gs-loc.apple.com`（走 DNS SAN），
@@ -299,6 +322,82 @@ swanctl --terminate --ike wlocop    # 踢掉旧会话, 让 iPhone 用新 TS 重�
 >
 > **为什么 VIP 不放在隧道 IP 池里**：`pools` 用 `10.0.0.0/24`，VIP 取 `10.7.0.1`
 > 避开了该段，防止 iOS 混淆对端地址。
+
+---
+
+## 五之二、自适应网络参数（1.1.02 起，换机器不用改配置）
+
+### 为什么需要
+
+1.1.01 及更早版本把 `192.168.5.2`（VPN/证书 SAN）、`br-lan`（网桥）、
+`10.7.0.1`（VIP）、`192.168.1.1`（示例 LAN）写死在 `40_wlocop`、默认 config、
+`swanctl.conf` 和文档里。换一台路由器 / 换 LAN 网段 / 后台 IP 不同时：
+
+- `40_wlocop` 把 gs-loc 劫持到**错误的 LAN IP**，还顺手 `dnsmasq restart`
+  → 与 OpenClash 的 DNS 串联链打架 → **整机断网**（实测发生过）；
+- 描述文件里的 IKEv2 `RemoteAddress` 与证书 IP SAN 指向不存在的地址 → VPN 连不上；
+- `local_ts` 落在 LAN 子网内 → iOS 不装 utun 路由 → WLOC 请求绕过隧道、握手 EOF。
+
+### 自动探测的五项
+
+| 项 | 探测顺序 | 落到哪里 |
+|---|---|---|
+| LAN IP | `network.lan.ipaddr` → `ubus/ifstatus` → `ip -4 addr` 反查 | 证书 IP SAN、描述文件 RemoteAddress、swanctl `id`/`dns` |
+| LAN 网桥 | **按 LAN IP 反查真实设备**（兼容 `br0`/`eth0`/DSA `lan1`）→ UCI `device`/`ifname` | `vip_dev`、VIP 挂载 |
+| WAN IP | UCI → `ubus` → `ip addr` → `ip route get 8.8.8.8` 的 src | 可选 `vpn_server=wan` 模式 |
+| VIP | 候选池 + `ip route get` 冲突检测 | dnsmasq 劫持目标、firewall ACCEPT、`local_ts`、init.d 挂载 |
+| 隧道池 | 候选池同样检测，避开直连网段 | swanctl `pools.addrs` |
+
+VIP 候选：`10.7 / 10.8 / 10.9 / 10.77 / 10.107 .0.1`、`172.19/20/29.0.1`、
+`192.168.240.1`、`198.19.0.1`。刻意避开 `127/8`、`169.254/16`、
+OpenClash fake-ip `198.18.0.1/16`、strongSwan 默认池 `10.0.0.0/24`。
+判定规则：`ip route get <候选>` 出现 `via` / unreachable（或取不到路由）= 不在任何
+直连子网内 → 可用；出现 `dev <iface> src ...` 且无 `via` = 落在已有子网 → 跳过。
+LAN 是 `10.0.0.0/8` 这类大网段时也能正确避开。
+
+### 与 OpenClash 共存的四条硬约束（1.1.02 已内置）
+
+1. **dnsmasq 只 `reload`，绝不 `restart`** —— 这是之前断网的直接原因。
+2. **劫持写成 dnsmasq 静态 `address`**，优先级高于 `server`；配了 `address` 的域名
+   直接应答、不进 Clash fake-ip 池。同步时按域名前缀清掉所有旧项（含旧版指向 LAN IP
+   的残留），避免留下两条互相打架的 address，同时保留其它插件加的无关项。
+3. **劫持目标是无冲突 VIP**，不是 LAN IP；VIP 与 LAN 网段错开，iOS 才会装 utun 路由。
+4. **firewall 显式 ACCEPT `VIP:443`**（`firewall.wlocop_vip`），抢在 OpenClash
+   TPROXY / QUIC REJECT 之前。192.168.5.1 上该规则 counter 有实际包数。
+
+`40_wlocop`（首次启动 / 在线安装）**只写 UCI、不碰任何服务**；服务启动时
+`init.d/wlocop` 调用 `wlocop-env sync` 做幂等同步，配置没变就不动、不 reload。
+
+### 命令
+
+```bash
+wlocop-env show                 # 只读，打印 lan_ip/lan_dev/wan_ip/vip/vip_dev/vpn_server/tunnel_pool
+wlocop-env sync                 # 立即幂等应用 (在线装包后执行一次即可)
+wlocop-env sync --boot          # 只写 UCI，供 uci-defaults 首次启动调用
+wlocop-env vip | vpn-server | lan-ip | wan-ip | pool
+logread -e wlocop-env           # 看同步日志
+cat /var/run/wlocop.env         # 最近一次同步结果
+```
+
+LuCI 的「自适应网络参数」面板会直接显示这些实测值；描述文件下载地址由
+`window.location.hostname` 生成，所以**后台从哪个 IP 打开就用哪个 IP**，不写死。
+
+### 手动覆盖
+
+UCI 里留空 / `auto` = 自动；填具体值 = 固定，自动逻辑不再改动它：
+
+```bash
+uci set wlocop.@wlocop[0].vpn_server='192.168.2.1'   # 也可填 DDNS 域名
+uci set wlocop.@wlocop[0].vpn_server='wan'            # 或取当前 WAN IP
+uci set wlocop.@wlocop[0].vpn_server_mode='wan'       # vpn_server 留空时按 WAN 取址
+uci set wlocop.@wlocop[0].vip='10.9.0.1/32'
+uci set wlocop.@wlocop[0].vip_dev='br0'
+uci commit wlocop && wlocop-env sync
+```
+
+> 改了 `vpn_server` / LAN 网段后，仍需点一次「重新生成描述文件」
+> （`wlocop-reissue profile`）让 iPhone 拿到新的 RemoteAddress；
+> `wlocop-reissue` 现在也会一并同步 swanctl 的 `id`/`dns`/`local_ts`/`addrs`。
 
 ---
 

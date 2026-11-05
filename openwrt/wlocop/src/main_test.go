@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"io"
@@ -29,7 +30,11 @@ func buildFakeWloc(lat, lon float64, acc int) []byte {
 }
 
 func fieldValue(b []byte, no int) (uint64, bool) {
-	fields, err := parseProtobuf(b)
+	start := findProtobufStart(b)
+	if start < 0 {
+		return 0, false
+	}
+	fields, err := parseProtobuf(b[start:])
 	if err != nil {
 		return 0, false
 	}
@@ -90,6 +95,52 @@ func TestPatchWloc(t *testing.T) {
 	same, changed2, _ := patchWloc(nonLoc, 1, 2, 25)
 	if changed2 || string(same) != string(nonLoc) {
 		t.Fatal("非坐标响应不应改写")
+	}
+}
+
+// TestPatchWlocWithFrameHeader 验证带二进制帧头的 WLOC 响应能被自动跳过帧头并改写坐标。
+// 复现: 日志中 122 字节响应以 12 字节帧头 (00 01 00 00 00 03 00 00 56 dd 12 34) 开头,
+// 旧逻辑从 0 解析即抛 "invalid protobuf field 0 at 0"; 新逻辑应跳过帧头成功改写。
+func TestPatchWlocWithFrameHeader(t *testing.T) {
+	frameHeader := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x56, 0xdd, 0x12, 0x34}
+	inner := buildFakeWloc(31.2304, 121.4737, 25) // 上海
+	resp := append(append([]byte{}, frameHeader...), inner...)
+
+	patched, changed, err := patchWloc(resp, 39.9042, 116.4074, 25)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("带帧头响应应被改写 (changed=true)")
+	}
+
+	// 改写后的坐标应是目标值
+	lat, ok := fieldValue(patched, 1)
+	if !ok || math.Abs(float64(lat)/1e8-39.9042) > 1e-7 {
+		t.Fatalf("带帧头 lat 改写错误: %v", float64(lat)/1e8)
+	}
+	lon, ok := fieldValue(patched, 2)
+	if !ok || math.Abs(float64(lon)/1e8-116.4074) > 1e-7 {
+		t.Fatalf("带帧头 lon 改写错误: %v", float64(lon)/1e8)
+	}
+
+	// 帧头必须原样保留在输出前部
+	if len(patched) < len(frameHeader) || !bytes.Equal(patched[:len(frameHeader)], frameHeader) {
+		t.Fatal("帧头未被原样保留")
+	}
+
+	// 非坐标类带帧头响应应透传且不报错 (对应日志里那些无害的扫描数据响应)
+	innerNonLoc := encodeField(7, 0, 123)
+	resp2 := append(append([]byte{}, frameHeader...), innerNonLoc...)
+	same, changed2, err2 := patchWloc(resp2, 1, 2, 25)
+	if err2 != nil {
+		t.Fatalf("非坐标带帧头响应不应报错: %v", err2)
+	}
+	if changed2 {
+		t.Fatal("非坐标带帧头响应不应改写")
+	}
+	if !bytes.Equal(same, resp2) {
+		t.Fatal("非坐标带帧头响应应原样透传")
 	}
 }
 
@@ -154,8 +205,14 @@ func TestSelectPageProtocol(t *testing.T) {
 	srv := httptest.NewServer(h)
 	defer srv.Close()
 
+	// 不跟随重定向, 以便断言 301 等跳转状态码
+	noRedirect := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	get := func(path string) (int, string) {
-		resp, err := http.Get(srv.URL + path)
+		resp, err := noRedirect.Get(srv.URL + path)
 		if err != nil {
 			t.Fatalf("GET %s: %v", path, err)
 		}

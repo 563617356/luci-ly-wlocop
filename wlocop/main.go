@@ -354,24 +354,88 @@ func innerData(content []byte) ([]byte, error) {
 	return content[dp : dp+int(ln)], nil
 }
 
-// stripEnvelope 去掉 Apple WLOC 响应的 8 字节前缀 + 2 字节大端长度信封。
-// 不匹配则原样返回 (兼容抓包得到的裸 protobuf)。
-func stripEnvelope(body []byte) ([]byte, bool) {
-	prefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
-	if len(body) >= 10 && bytes.Equal(body[:8], prefix) {
-		length := int(body[8])<<8 | int(body[9])
-		if 10+length <= len(body) {
-			return body[10 : 10+length], true
+// findProtobufStart 在 body 中定位 protobuf 消息起点, 用于跳过未知帧头。
+// 策略: 先试常见帧头长度 (0/4/8/12), 再全扫描兜底; 返回第一个能完整解析的偏移,
+// 若某偏移同时含定位相关字段 (AppleWLoc 的 field2=WifiDevice) 则立即采用。
+func findProtobufStart(b []byte) int {
+	best := -1
+	for _, off := range []int{0, 4, 8, 12} {
+		if off >= len(b) {
+			continue
+		}
+		fields, err := parseFields(b[off:])
+		if err != nil {
+			continue
+		}
+		if hasWifiDevice(fields) {
+			return off
+		}
+		if best == -1 {
+			best = off
 		}
 	}
-	return body, false
+	for off := 0; off < len(b); off++ {
+		fields, err := parseFields(b[off:])
+		if err != nil {
+			continue
+		}
+		if hasWifiDevice(fields) {
+			return off
+		}
+		if best == -1 {
+			best = off
+		}
+	}
+	return best
 }
 
-// wrapEnvelope 把 protobuf 裸数据重新包回响应信封。
-func wrapEnvelope(p []byte) []byte {
-	out := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
-	out = append(out, byte((len(p)>>8)&0xff), byte(len(p)&0xff))
-	return append(out, p...)
+// hasWifiDevice 判断字段列表是否含 AppleWLoc 的定位载体 (field2=WifiDevice, wire type 2)。
+func hasWifiDevice(fields []pfield) bool {
+	for _, f := range fields {
+		if f.no == 2 && f.wt == 2 {
+			return true
+		}
+	}
+	return false
+}
+
+// stripEnvelope 去掉 Apple WLOC 响应的信封前缀, 返回 (内层数据, 被剥除的前缀)。
+// 兼容两类已观察到的信封:
+//   - 0x01 变体: 8 字节前缀(00 01 00 00 00 01 00 00) + 2 字节大端长度 → 从第 10 字节起
+//   - 0x03 变体: 8 字节前缀(00 01 00 00 00 03 00 00) + 4 字节(原样保留) → 从第 12 字节起
+//     实测 locationd 上报"附近 WiFi/BLE 扫描"的 /clls/wloc 响应即此变体; 旧逻辑不识别,
+//     导致从偏移 0 硬解析帧头首字节 -> "invalid protobuf field 0 at 0"。
+// 不匹配任何已知信封时, 自动定位 protobuf 起点 (跳过未知帧头), 保证不报错、不丢失前缀。
+// prefix 为 nil 表示无信封 (裸 protobuf)。
+func stripEnvelope(body []byte) ([]byte, []byte) {
+	p01 := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00}
+	if len(body) >= 10 && bytes.Equal(body[:8], p01) {
+		length := int(body[8])<<8 | int(body[9])
+		if 10+length <= len(body) {
+			return body[10 : 10+length], body[:10]
+		}
+	}
+	p03 := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00}
+	if len(body) >= 12 && bytes.Equal(body[:8], p03) {
+		// 4 字节 (offset 8-11) 原样保留在前缀, protobuf 从 12 起
+		return body[12:], body[:12]
+	}
+	// 兜底: 自动定位 protobuf 起点, 跳过任何未知帧头
+	if off := findProtobufStart(body); off > 0 {
+		return body[off:], body[:off]
+	}
+	return body, nil
+}
+
+// wrapEnvelope 把改写后的 protobuf 拼回剥除时记录的前缀。
+// prefix 为 nil 表示当初是裸 protobuf (无信封), 直接返回 pb。
+func wrapEnvelope(prefix, pb []byte) []byte {
+	if prefix == nil {
+		return pb
+	}
+	out := make([]byte, 0, len(prefix)+len(pb))
+	out = append(out, prefix...)
+	return append(out, pb...)
 }
 
 // rewriteWLoc 改写 AppleWLoc 里所有 wifi_devices[].location 的定位参数。
@@ -466,7 +530,7 @@ func patchWloc(body []byte, lat, lon float64, hacc int, alt float64, vacc int) (
 		data = gz
 	}
 
-	inner, hadEnv := stripEnvelope(data)
+	inner, prefix := stripEnvelope(data)
 	pb, changed, err := rewriteWLoc(inner, lat, lon, hacc, alt, vacc)
 	if err != nil {
 		return nil, false, err
@@ -474,10 +538,7 @@ func patchWloc(body []byte, lat, lon float64, hacc int, alt float64, vacc int) (
 	if !changed {
 		return body, false, nil
 	}
-	out := pb
-	if hadEnv {
-		out = wrapEnvelope(pb)
-	}
+	out := wrapEnvelope(prefix, pb)
 	if wasGzip {
 		gz, err := gzipData(out)
 		if err != nil {

@@ -166,14 +166,23 @@ func parseProtobuf(b []byte) ([]pfield, error) {
 			value = v
 			pos = np2
 		case 1:
+			if pos+8 > len(b) {
+				return nil, fmt.Errorf("truncated fixed64 at %d", start)
+			}
 			pos += 8
 		case 2:
 			ln, np2, err := readVarint(b, pos)
 			if err != nil {
 				return nil, err
 			}
+			if uint64(np2)+ln > uint64(len(b)) {
+				return nil, fmt.Errorf("truncated length-delimited at %d", start)
+			}
 			pos = np2 + int(ln)
 		case 5:
+			if pos+4 > len(b) {
+				return nil, fmt.Errorf("truncated fixed32 at %d", start)
+			}
 			pos += 4
 		default:
 			return nil, fmt.Errorf("unsupported wire type %d", wireType)
@@ -183,6 +192,59 @@ func parseProtobuf(b []byte) ([]pfield, error) {
 		fields = append(fields, pfield{fieldNo: fieldNo, wireType: wireType, value: value, raw: raw})
 	}
 	return fields, nil
+}
+
+// hasCoords 判断字段列表是否含坐标字段 (field1/field2 且为 varint)。
+func hasCoords(fields []pfield) bool {
+	for _, f := range fields {
+		if (f.fieldNo == 1 || f.fieldNo == 2) && f.wireType == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// findProtobufStart 在 body 中定位 protobuf 消息起点。
+//
+// 背景: WLOC 的部分 /clls/wloc 响应带有二进制帧头(实测 12 字节), protobuf 并非从 0 开始。
+// 旧逻辑从偏移 0 硬解析, 遇到帧头首字节即抛 "invalid protobuf field 0 at 0"。
+//
+// 策略: 从各偏移尝试解析(先试常见帧头长度 0/4/8/12, 再全扫描兜底), 返回第一个能
+// 完整解析的偏移; 若某偏移同时含坐标字段则立即采用。由此保证:
+//   - 纯坐标响应 (offset 0 即合法) 行为完全不变;
+//   - 带帧头的响应自动跳过帧头, 不再刷 error 日志;
+//   - 解析异常不会 panic (parseProtobuf 已做边界检查, 越界返回 error 而非越界)。
+func findProtobufStart(b []byte) int {
+	best := -1
+	candidates := []int{0, 4, 8, 12}
+	for _, off := range candidates {
+		if off >= len(b) {
+			continue
+		}
+		fields, err := parseProtobuf(b[off:])
+		if err != nil {
+			continue
+		}
+		if hasCoords(fields) {
+			return off
+		}
+		if best == -1 {
+			best = off
+		}
+	}
+	for off := 0; off < len(b); off++ {
+		fields, err := parseProtobuf(b[off:])
+		if err != nil {
+			continue
+		}
+		if hasCoords(fields) {
+			return off
+		}
+		if best == -1 {
+			best = off
+		}
+	}
+	return best
 }
 
 func encodeField(fieldNo, wireType int, value uint64) []byte {
@@ -196,7 +258,11 @@ func encodeField(fieldNo, wireType int, value uint64) []byte {
 // patchWloc 解析 WLOC 响应, 改写 field1=lat field2=lon field3=acc (varint=round(坐标*1e8)),
 // 其余字段原样透传。若缺 field1/field2 则原样返回 (changed=false)。
 func patchWloc(resp []byte, lat, lon float64, acc int) ([]byte, bool, error) {
-	fields, err := parseProtobuf(resp)
+	start := findProtobufStart(resp)
+	if start < 0 {
+		return resp, false, nil
+	}
+	fields, err := parseProtobuf(resp[start:])
 	if err != nil {
 		return nil, false, err
 	}
@@ -212,7 +278,8 @@ func patchWloc(resp []byte, lat, lon float64, acc int) ([]byte, bool, error) {
 	if !hasLat || !hasLon {
 		return resp, false, nil
 	}
-	var out []byte
+	// 保留帧头/前缀 (start 之前的字节), 仅改写 protobuf 部分, 避免响应结构损坏
+	out := append(make([]byte, 0, start+len(resp)), resp[:start]...)
 	for _, f := range fields {
 		switch {
 		case f.fieldNo == 1 && f.wireType == 0:

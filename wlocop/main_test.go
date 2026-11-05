@@ -111,7 +111,7 @@ func TestPatchWloc(t *testing.T) {
 	loc := makeLocationBytes(int64(math.Round(31.2304*1e8)), int64(math.Round(121.4737*1e8)), 25)
 	wd := makeWifiDeviceBytes("aa:bb:cc:dd:ee:ff", loc)
 	pb := makeAppleWLocBytes(wd)
-	orig := wrapEnvelope(pb) // 带信封
+	orig := wrapEnvelope([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, byte(len(pb) >> 8), byte(len(pb) & 0xff)}, pb) // 带 0x01 信封
 
 	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25, 480, 10) // 北京
 	if err != nil {
@@ -164,7 +164,7 @@ func TestPatchWlocGzip(t *testing.T) {
 	loc := makeLocationBytes(int64(math.Round(31.2304*1e8)), int64(math.Round(121.4737*1e8)), 25)
 	wd := makeWifiDeviceBytes("aa:bb:cc:dd:ee:ff", loc)
 	pb := makeAppleWLocBytes(wd)
-	orig := wrapEnvelope(pb) // 带信封
+	orig := wrapEnvelope([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, byte(len(pb) >> 8), byte(len(pb) & 0xff)}, pb) // 带 0x01 信封
 
 	gz, err := gzipData(orig)
 	if err != nil {
@@ -207,6 +207,44 @@ func TestPatchWlocGzip(t *testing.T) {
 	}
 	if dec[0] != 0x00 || dec[1] != 0x01 {
 		t.Fatal("gzip 路径信封未保留")
+	}
+}
+
+// TestPatchWlocScanEnvelope03 复现并验证 locationd "附近 WiFi/BLE 扫描" 响应的修复:
+// 该类 /clls/wloc 响应带 0x03 信封 (8 字节前缀 00 01 00 00 00 03 00 00 + 4 字节), protobuf 从第 12 字节起。
+// 旧逻辑 stripEnvelope 仅识别 0x01 变体, 导致从偏移 0 解析帧头 -> "invalid protobuf field 0 at 0"。
+// 修复后: 识别 0x03 信封, 跳过帧头; 因无 WifiDevice 而透传 (changed=false), 不报错、保留前缀。
+func TestPatchWlocScanEnvelope03(t *testing.T) {
+	// 内层 protobuf: field1(wt2)=MAC 字符串, 无 WifiDevice
+	macStr := []byte("0:16:78:a:e9:f0")
+	inner := append(append(writeVarint(1<<3|2), writeVarint(uint64(len(macStr)))...), macStr...)
+	// 0x03 信封: 8 字节前缀 + 4 字节 (原样保留) + 内层
+	envPrefix := []byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x56, 0xdd, 0x12, 0x34}
+	orig := append(append([]byte{}, envPrefix...), inner...)
+
+	patched, changed, err := patchWloc(orig, 39.9042, 116.4074, 25, 480, 10)
+	if err != nil {
+		t.Fatalf("0x03 信封响应不应报错: %v", err)
+	}
+	if changed {
+		t.Fatal("0x03 信封扫描响应不应改写坐标")
+	}
+	// 必须原样透传且保留 0x03 前缀 (前 12 字节不变)
+	if string(patched) != string(orig) {
+		t.Fatal("0x03 信封响应应原样透传")
+	}
+
+	// 正向: 真正的 AppleWLoc 坐标响应 (0x01 信封) 仍能正常改写, 不因本次改动退化
+	loc := makeLocationBytes(int64(math.Round(31.2304*1e8)), int64(math.Round(121.4737*1e8)), 25)
+	wd := makeWifiDeviceBytes("aa:bb:cc:dd:ee:ff", loc)
+	pb := makeAppleWLocBytes(wd)
+	good := wrapEnvelope([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, byte(len(pb)>>8), byte(len(pb)&0xff)}, pb)
+	pg, cg, eg := patchWloc(good, 39.9042, 116.4074, 25, 480, 10)
+	if eg != nil || !cg {
+		t.Fatalf("0x01 信封坐标响应应改写: err=%v changed=%v", eg, cg)
+	}
+	if lat, lon, _, _, ok := inspectLoc(pg); !ok || math.Abs(float64(lat)/1e8-39.9042) > 1e-7 || math.Abs(float64(lon)/1e8-116.4074) > 1e-7 {
+		t.Fatal("0x01 信封坐标响应改写不一致")
 	}
 }
 

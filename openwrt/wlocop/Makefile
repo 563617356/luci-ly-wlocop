@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wlocop
-PKG_VERSION:=1.1.02
+PKG_VERSION:=1.1.03
 PKG_RELEASE:=1
 PKG_MAINTAINER:=563617356
 PKG_LICENSE:=MIT
@@ -95,9 +95,13 @@ define Package/wlocop/install
 	$(INSTALL_BIN) ./files/etc/uci-defaults/40_wlocop $(1)/etc/uci-defaults/40_wlocop
 
 	# strongSwan IKEv2 服务端配置: iPhone 必须连上原生 VPN, locationd 才会信任
-	# 自签 CA (详见 DEPLOY.md §九)。此前遗漏导致打包固件完全没有这份配置。
-	$(INSTALL_DIR) $(1)/etc/swanctl
-	$(INSTALL_CONF) ./files/etc/swanctl/swanctl.conf $(1)/etc/swanctl/swanctl.conf
+	# 自签 CA (详见 DEPLOY.md §九)。
+	# 1.1.03 起装到 conf.d/ 片段, 绝不覆盖 /etc/swanctl/swanctl.conf ——
+	# 那个文件属于 strongswan-swanctl 包, 直接打包会导致 apk
+	# "trying to overwrite ... owned by ..." 而安装失败。官方主 conf 末尾
+	# 本就有 `include conf.d/*.conf`, 片段会自动加载 (详见 DEPLOY.md §九)。
+	$(INSTALL_DIR) $(1)/etc/swanctl/conf.d
+	$(INSTALL_CONF) ./files/etc/swanctl/conf.d/wlocop.conf $(1)/etc/swanctl/conf.d/wlocop.conf
 endef
 
 $(eval $(call BuildPackage,wlocop))

@@ -24,7 +24,9 @@ else
 	wloc_vip() { printf '%s\n' '10.7.0.1/32'; }
 	wloc_pool_subnet() { printf '%s\n' '10.0.0.0/24'; }
 	wloc_sync_swanctl() {
-		local f=/etc/swanctl/swanctl.conf
+		local f=/etc/swanctl/conf.d/wlocop.conf
+		# 兼容 1.1.02 及更早: 整份配置写在主 conf 里
+		[ -f "$f" ] || f=/etc/swanctl/swanctl.conf
 		[ -f "$f" ] || return 0
 		sed -i "s/\(id = \)[0-9][0-9.]*$/\1$1/" "$f"
 		sed -i "s/\(dns = \).*/\1$1/" "$f"
@@ -36,12 +38,13 @@ fi
 VPN_SERVER="$(wloc_vpn_server)"
 [ -n "$VPN_SERVER" ] || { echo '错误: 取不到 VPN 服务端地址' >&2; exit 1; }
 
-# 同步 swanctl.conf 四处地址 (id / dns / local_ts / addrs) 到当前网络。
-# 改 LAN/WAN 网段后这四行必须跟随, 否则 IKE 身份与证书 SAN 不匹配 / VPN 端连错。
-# profile 与 ca 两种模式都会调用, 实现「改 IP 一键同步」。
+# 同步 strongSwan 配置四处地址 (id / dns / local_ts / addrs) 到当前网络。
+# 1.1.03 起目标是 /etc/swanctl/conf.d/wlocop.conf 片段; env.sh 会自动兼容旧版
+# 写在主 conf 里的情况。改 LAN/WAN 网段后这四行必须跟随, 否则 IKE 身份与
+# 证书 SAN 不匹配 / VPN 端连错。
 sync_swanctl_ip() {
 	wloc_sync_swanctl "$VPN_SERVER" "$(wloc_vip)" "$(wloc_pool_subnet)" >/dev/null
-	echo "OK: 已同步 swanctl.conf id/dns/local_ts/addrs -> $VPN_SERVER / $(wloc_vip) / $(wloc_pool_subnet)"
+	echo "OK: 已同步 strongSwan 配置 id/dns/local_ts/addrs -> $VPN_SERVER / $(wloc_vip) / $(wloc_pool_subnet)"
 }
 
 CERT_DIR=/etc/wlocop

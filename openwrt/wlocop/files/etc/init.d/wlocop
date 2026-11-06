@@ -71,7 +71,8 @@ ensure_certs() {
 	return 0
 }
 
-# 隧道专用 VIP: 必须与 LAN 网段错开, 否则 iOS 不装 utun 路由(详见 swanctl.conf 注释)
+# 隧道专用 VIP: 必须与 LAN 网段错开, 否则 iOS 不装 utun 路由
+# (详见 /etc/swanctl/conf.d/wlocop.conf 顶部说明)
 ensure_vip() {
 	[ -z "$VIP" ] && return 0
 	ip addr show dev "$VIPDEV" 2>/dev/null | grep -q " ${VIP%%/*}/" && return 0
@@ -84,6 +85,35 @@ ensure_vip() {
 drop_vip() {
 	[ -z "$VIP" ] && return 0
 	ip addr del "$VIP" dev "$VIPDEV" 2>/dev/null
+	return 0
+}
+
+# 把 wlocop 自签 CA + 叶子证书导入 strongSwan 证书目录, 并加载 IKEv2 配置。
+# 1.1.02 及更早版本只打包了配置, 证书必须手工 cp, 重装/升级即丢失;
+# 1.1.03 起这里做幂等同步 (内容没变就不复制), 每次启动都 load-all 一次,
+# 保证首次安装后 conf.d 片段能立刻被 charon 读到。strongSwan 没装则直接跳过。
+ensure_swanctl_certs() {
+	[ -d /etc/swanctl ] || return 0
+	local changed=0 pair src dst
+	mkdir -p /etc/swanctl/x509ca /etc/swanctl/x509 /etc/swanctl/private || return 0
+	for pair in \
+		"$CERTDIR/ca.crt|/etc/swanctl/x509ca/ca.crt" \
+		"$CERTDIR/gs-loc.apple.com.crt|/etc/swanctl/x509/gs-loc.apple.com.crt" \
+		"$CERTDIR/gs-loc.apple.com.key|/etc/swanctl/private/gs-loc.apple.com.key"
+	do
+		src=${pair%%|*}
+		dst=${pair##*|}
+		[ -f "$src" ] || continue
+		if ! cmp -s "$src" "$dst" 2>/dev/null; then
+			cp -f "$src" "$dst" 2>/dev/null && changed=1
+		fi
+	done
+	chmod 600 /etc/swanctl/private/gs-loc.apple.com.key 2>/dev/null || true
+	[ "$changed" = '1' ] && logger -t "$NAME" "已同步 strongSwan 服务端证书"
+	if [ -x /usr/sbin/swanctl ] && [ -f /etc/swanctl/conf.d/wlocop.conf ]; then
+		/usr/sbin/swanctl --load-all >/dev/null 2>&1 \
+			|| logger -t "$NAME" "警告: swanctl --load-all 失败, IKEv2 可能不可用"
+	fi
 	return 0
 }
 
@@ -102,6 +132,7 @@ start_service() {
 		return 1
 	}
 	ensure_vip
+	ensure_swanctl_certs
 	procd_open_instance "$NAME"
 	procd_set_param command "$PROG" \
 		-listen "$LISTEN" \

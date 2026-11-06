@@ -65,10 +65,14 @@ jobs:
             echo "- OpenWrt 24.10 SDK: .ipk"
             echo "- OpenWrt 25.12 SDK: .apk"
             echo
-            echo "### 架构"
+            echo "### 架构与安装包选择 (1.1.03 起)"
             echo
-            echo "- 本流水线编译目标: aarch64 (armsr/armv8)，适用于 aarch64 路由器。"
-            echo "- 32 位 armv8l / 其它架构: 在 .github/workflows/ 增加对应 .env (SDK 下载地址) 与矩阵项即可，"
+            echo "- 同时产出 **aarch64_generic**（armsr/armv8 SDK）与 **aarch64_cortex-a53**（qualcommax SDK）两套包。"
+            echo "- 真实路由器（ImmortalWrt / OpenWrt 25.12、ipq60xx / ipq807x 等）请选文件名含"
+            echo "  \`aarch64_cortex-a53\` 的包，无需再手工往 \`/etc/apk/arch\` 追加 \`aarch64_generic\`。"
+            echo "- 虚拟机 / 通用 arm64 软路由等 aarch64_generic 设备继续用原来那套。"
+            echo "- LuCI 界面包为 ARCH=all，通用；两套 SDK 下同名，Release 只保留一份。"
+            echo "- 其它架构: 在 .github/workflows/ 增加对应 .env (SDK 下载地址) 与矩阵项即可，"
             echo "  Makefile 会按 OpenWrt \$(ARCH) 自动选 GO_ARCH。"
             echo
             if [ -n "$previous_tag" ]; then
@@ -89,16 +93,27 @@ jobs:
     name: Build ${{ matrix.label }}
     needs: prepare
     runs-on: ubuntu-latest
+    # continue-on-error 必须写在 job 级才生效；写在 matrix include 里只是普通变量。
+    continue-on-error: ${{ matrix.allow_failure || false }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - id: openwrt_24_ipk
-            label: OpenWrt 24.10 IPK (aarch64)
+            label: OpenWrt 24.10 IPK (aarch64_generic)
           - id: openwrt_25_apk
-            label: OpenWrt 25.12 APK (aarch64)
+            label: OpenWrt 25.12 APK (aarch64_generic)
             # apk 为可选项：25.x 的 APK 构建比 24.10 更严格，失败不影响 ipk 发布
-            continue-on-error: true
+            allow_failure: true
+          # 1.1.03 起额外用目标设备 SDK 编译 aarch64_cortex-a53 包。
+          # 这两项设为可选：新 SDK 万一拉不下来也不会挡住发版，
+          # 失败会在各自的 APK_FAILURE.md / BUILD-INFO 里留下记录。
+          - id: openwrt_24_ipk_a53
+            label: OpenWrt 24.10 IPK (aarch64_cortex-a53)
+            allow_failure: true
+          - id: openwrt_25_apk_a53
+            label: OpenWrt 25.12 APK (aarch64_cortex-a53)
+            allow_failure: true
 
     steps:
       - name: Install packages
@@ -212,6 +227,7 @@ jobs:
             echo "Build ID: ${{ matrix.id }}"
             echo "SDK: ${SDK_NAME}"
             echo "Package format: ${PACKAGE_EXT}"
+            echo "Target package arch: ${PACKAGE_ARCH}"
             echo "Package count: ${#pkg_files[@]}"
           } > "$dist_dir/BUILD-INFO.txt"
 
@@ -223,18 +239,19 @@ jobs:
           mkdir -p "$dist_dir"
           shopt -s nullglob
           apks=("$dist_dir"/*.apk)
-          if [ "${{ matrix.id }}" = "openwrt_25_apk" ] && [ ${#apks[@]} -eq 0 ]; then
+          if [ "${PACKAGE_EXT:-}" = "apk" ] && [ ${#apks[@]} -eq 0 ]; then
             {
-              echo "APK 构建未产出 .apk 包（OpenWrt 25.12 分支）。"
+              echo "APK 构建任务 \`${{ matrix.id }}\`（${PACKAGE_ARCH:-未知架构}）未产出 .apk 包。"
               echo ""
-              echo "**常见原因**：25.x 的 APK 构建比 24.10 更严格（luci.mk / 包签名 / conffiles / 符号链接等）。"
+              echo "**常见原因**：25.x 的 APK 构建比 24.10 更严格（luci.mk / 包签名 / conffiles / 符号链接等），或目标 SDK 下载失败。"
               echo ""
               echo "**末尾 80 行编译日志：**"
               echo '```'
               tail -n 80 /tmp/compile.log 2>/dev/null || true
               echo '```'
               echo ""
-              echo "完整日志请查看本次 workflow run 的 \`Build OpenWrt 25.12 APK (aarch64)\` 任务。"
+              echo "完整日志请查看本次 workflow run 的 \`Build ${{ matrix.label }}\` 任务。"
+              echo "其余架构/格式的包不受影响，可照常下载。"
             } > "$dist_dir/APK_FAILURE.md"
           fi
 
@@ -251,7 +268,9 @@ jobs:
     needs:
       - prepare
       - build
-    if: startsWith(github.ref, 'refs/tags/')
+    # 4 个矩阵项里有 3 个是 continue-on-error 的可选构建；用 always() 保证
+    # 任一可选 SDK 失败时仍能把已产出的包发布出去（下方另有"至少一个包"硬检查）。
+    if: always() && !cancelled() && startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -280,7 +299,14 @@ jobs:
             [ -d "$dir" ] || continue
             for package in "$dir"/*.ipk "$dir"/*.apk; do
               [ -f "$package" ] || continue
-              cp "$package" releases/
+              base="$(basename "$package")"
+              # ARCH=all 的 LuCI 包在 generic / cortex-a53 两套 SDK 下同名同版本：
+              # 只保留先收集到的一份，避免互相覆盖后 sha256sums 与实际资产不一致。
+              if [ -f "releases/$base" ]; then
+                echo "skip duplicate asset: $base (from $(basename "$dir"))"
+                continue
+              fi
+              cp "$package" "releases/$base"
             done
             [ -f "$dir/BUILD-INFO.txt" ] && cp "$dir/BUILD-INFO.txt" "releases/$(basename "$dir")-BUILD-INFO.txt"
             [ -f "$dir/APK_FAILURE.md" ] && cat "$dir/APK_FAILURE.md" >> releases/_apk_failure.md
@@ -300,6 +326,13 @@ jobs:
           # 兜底: 任何 0 字节文件都不该进 assets
           find releases -maxdepth 1 -type f -empty -delete
 
+          # 硬检查: 至少有一个 ipk/apk 才允许发布, 避免 SDK 全挂时发出空 Release
+          pkgs=(releases/*.ipk releases/*.apk)
+          if [ ${#pkgs[@]} -eq 0 ]; then
+            echo "::error::没有任何 ipk/apk 产物，终止发布"
+            exit 1
+          fi
+
           ls -lh releases
 
       - name: Build final release notes
@@ -311,7 +344,7 @@ jobs:
               echo ""
               echo "## ⚠️ APK 构建状态"
               echo ""
-              echo "本次发布**未包含** OpenWrt 25.12 (apk) 包。原因如下："
+              echo "本次发布有 APK 构建任务未产出包（其余架构/格式的资产不受影响）。原因如下："
               echo ""
               cat releases/_apk_failure.md
             } >> final-notes.md

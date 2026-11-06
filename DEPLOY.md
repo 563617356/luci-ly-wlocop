@@ -22,6 +22,17 @@
 > **1.1.02 起包内所有地址都由 `wlocop-env` 运行时自动探测**，换路由器、换 LAN/WAN 网段、
 > 换网桥名、换后台管理 IP 都无需手改配置；实际值以 `wlocop-env show` 输出为准。见 §五之二。
 
+### 1.1.03 打包层修复（真机装包暴露的 3+1 个缺陷）
+
+| 项 | 1.1.02 及更早 | 1.1.03 |
+|---|---|---|
+| 包架构 | 只有 armsr/armv8 SDK 出的 `aarch64_generic`；真实路由器 `apk add` 报 `arch mismatch / uninstallable`，得手工往 `/etc/apk/arch` 追加 | CI 同时出 **aarch64_generic** 与 **aarch64_cortex-a53**（qualcommax SDK）两套；ipq60xx / ipq807x 等真机直接装文件名含 `aarch64_cortex-a53` 的包 |
+| strongSwan 配置 | 包自带 `/etc/swanctl/swanctl.conf`，与 `strongswan-swanctl` 冲突（apk RC=1，VPN 段其实没写进去） | 改为 `/etc/swanctl/conf.d/wlocop.conf` 片段，不碰主 conf（主 conf 有 `include conf.d/*.conf`） |
+| 自适应同步目标 | `env.sh` 默认同步主 conf，改成 conf.d 后换网段不跟随 | 默认同步 conf.d 片段；仍兼容旧版把配置写在主 conf 的情况 |
+| 服务端证书（顺带补） | 首次装包后必须手工 `cp` 三份证书到 `/etc/swanctl/x509ca`、`x509`、`private`，重装即丢 | `init.d/wlocop` 每次启动幂等同步证书并 `swanctl --load-all`，装完包 IKEv2 即可用 |
+
+> Release 里 LuCI 界面包是 `ARCH=all`，两套 SDK 下同名，只保留一份；主程序包按架构区分。
+
 ---
 
 ## 一、固件需含的 strongswan 包
@@ -34,7 +45,7 @@ CONFIG_PACKAGE_strongswan-charon=y
 CONFIG_PACKAGE_strongswan-swanctl=y
 # 元包：拉起 libstrongswan 与常用 plugin 集合
 CONFIG_PACKAGE_strongswan-default=y
-# 我们 swanctl.conf 里用 aes256gcm16 提案，default 不含 gcm，必须显式加
+# 我们 conf.d/wlocop.conf 里用 aes256gcm16 提案，default 不含 gcm，必须显式加
 CONFIG_PACKAGE_strongswan-mod-gcm=y
 # EAP-MSCHAPv2 服务端所需
 CONFIG_PACKAGE_strongswan-mod-eap-mschapv2=y
@@ -117,7 +128,8 @@ SERVER="$(wlocop-env vpn-server)"          # 自动探测 LAN IP (或配置的 W
 > 叶子证书若只有 DNS SAN，iPhone 连 IKEv2 时会报「服务器证书不受信任」而握手失败。
 > `genca -server <IP>` 会自动把该 IP 加进叶子证书的 IP SAN——**务必带 `-server` 参数**。
 
-把证书复制到 strongswan 目录（**文件名必须与 `swanctl.conf` 里 `certs =` 引用的保持一致**）：
+把证书复制到 strongswan 目录（**文件名必须与 `conf.d/wlocop.conf` 里 `certs =` 引用的保持一致**）。
+1.1.03 起 `init.d/wlocop` 每次启动会幂等自动完成这一段并 `swanctl --load-all`，装包后无需手敲：
 
 ```bash
 cp /etc/wlocop/ca.crt                 /etc/swanctl/x509ca/ca.crt
@@ -126,15 +138,27 @@ cp /etc/wlocop/gs-loc.apple.com.key   /etc/swanctl/private/gs-loc.apple.com.key
 chmod 600 /etc/swanctl/private/gs-loc.apple.com.key
 ```
 
-> 若不小心改成别的名字（如 `wlocop-server.crt`），必须同步改 `swanctl.conf` 里的
+> 若不小心改成别的名字（如 `wlocop-server.crt`），必须同步改 `/etc/swanctl/conf.d/wlocop.conf` 里的
 > `local { certs = ... }`，否则 `swanctl --load-all` 会报找不到证书。
 
 ---
 
 ## 四、放置 strongswan 配置
 
-把本仓库 `openwrt/wlocop/files/etc/swanctl/swanctl.conf` 复制到路由器 `/etc/swanctl/swanctl.conf`，
-并按实际 LAN IP 调整 `local_addrs` / `local_ts` / `dns`（示例为 `192.168.5.2`）：
+> ⚠️ **本节是早期手动联调记录**（示例里 `local_addrs = 192.168.5.2`、`local_ts` 用 LAN IP，
+> 属于已被 §五之一 VIP 方案取代的旧写法，仅用于理解 IKEv2 配置结构，勿照抄）。
+>
+> **1.1.03 起请直接装包**：包内文件是 `openwrt/wlocop/files/etc/swanctl/conf.d/wlocop.conf`，
+> 安装到路由器 `/etc/swanctl/conf.d/wlocop.conf`。主 `/etc/swanctl/swanctl.conf` 属于
+> `strongswan-swanctl` 包，1.1.02 及更早版本直接打包覆盖它，apk 会报
+> `trying to overwrite ... owned by strongswan-swanctl`（RC=1），结果 VPN 段根本没写进去。
+> 官方主 conf 末尾本就有 `include conf.d/*.conf`，片段会自动加载；四处地址由
+> `wlocop-env` 运行时自适应，不要手工改占位 IP。
+>
+> 从 1.1.02 升级、且曾手工建过 `conf.d/wlocop.conf` 的机器：若安装后出现
+> `wlocop.conf.apk-new`，是 apk 保留了已有文件，旧文件本身可用，按需决定是否替换。
+
+历史示例（仅供对照字段）：
 
 ```ini
 connections {
@@ -290,7 +314,7 @@ ip route get 10.7.0.1                        # 应返回: local 10.7.0.1 dev lo 
 
 | 位置 | 改成 |
 |---|---|
-| `/etc/swanctl/swanctl.conf` → `children.wlocop.local_ts` | `10.7.0.1/32`（不再是 LAN IP） |
+| `/etc/swanctl/conf.d/wlocop.conf` → `children.wlocop.local_ts` | `10.7.0.1/32`（不再是 LAN IP） |
 | dnsmasq 劫持目标 | `/gs-loc.apple.com/10.7.0.1`、`/gs-loc-cn.apple.com/10.7.0.1` |
 | `/etc/init.d/wlocop` | 启动时自动挂载 VIP（已内置，UCI 项 `wlocop.@wlocop[0].vip` / `vip_dev`） |
 
@@ -334,7 +358,7 @@ swanctl --load-all
 
 1.1.01 及更早版本把 `192.168.5.2`（VPN/证书 SAN）、`br-lan`（网桥）、
 `10.7.0.1`（VIP）、`192.168.1.1`（示例 LAN）写死在 `40_wlocop`、默认 config、
-`swanctl.conf` 和文档里。换一台路由器 / 换 LAN 网段 / 后台 IP 不同时：
+strongSwan 配置文件和文档里。换一台路由器 / 换 LAN 网段 / 后台 IP 不同时：
 
 - `40_wlocop` 把 gs-loc 劫持到**错误的 LAN IP**，还顺手 `dnsmasq restart`
   → 与 OpenClash 的 DNS 串联链打架 → **整机断网**（实测发生过）；
@@ -548,8 +572,8 @@ python3 -c "import plistlib;print(plistlib.load(open('/www/wlocop-ca.mobileconfi
 `NumberOfAuthenticationAttempts` / `TTLSInnerAuthentication` / `OuterIdentity`，其余 Apple
 一律忽略。拿不到凭据时 iOS 就反过来向用户索要。
 
-`AuthName`/`AuthPassword` 需与 `/etc/swanctl/swanctl.conf` 的 `secrets { eap-wlocop { id secret } }`
-一致（默认同为 `wlocop` / `wlocop`）。
+`AuthName`/`AuthPassword` 需与 `/etc/swanctl/conf.d/wlocop.conf` 的
+`secrets { eap-wlocop { id secret } }` 一致（默认同为 `wlocop` / `wlocop`）。
 
 > **别混淆**：安装最后一步要求输入的是 iPhone **锁屏密码**，属正常流程；
 > 这里说的是另外弹出的「用户名 + 密码」两个输入框。

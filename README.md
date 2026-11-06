@@ -170,9 +170,12 @@ wlocop clear                   # 停用改写并删除持久化文件
 > 把 gs-loc 劫持到 **LAN IP** 并 `/etc/init.d/dnsmasq restart` 会打断
 > 「dnsmasq(53) → clash(7874)」串联 DNS 链，实测导致整机断网；而且 `local_ts`
 > 落在 LAN 子网内时 iOS 不装 utun 路由，VPN 永远 0 流量。
-> **当前正确做法**：安装 1.1.02+ 的 ipk，`wlocop-env` 会自动探测 LAN/WAN IP、LAN 网桥，
-> 挑选与直连网段不冲突的 VIP，写 dnsmasq 静态 `address` + firewall 放行，且只 `reload` 不 `restart`。
-> 详见 `DEPLOY.md` §五之二。
+> **当前正确做法**：安装 1.1.03+ 的 ipk/apk —— 本机是 `aarch64_cortex-a53`，请选文件名含该架构的
+> Release 包（1.1.02 及更早只有 `aarch64_generic`，装时要手工改 `/etc/apk/arch`）。
+> `wlocop-env` 会自动探测 LAN/WAN IP、LAN 网桥，挑选与直连网段不冲突的 VIP，
+> 写 dnsmasq 静态 `address` + firewall 放行，且只 `reload` 不 `restart`；
+> IKEv2 配置装在 `/etc/swanctl/conf.d/wlocop.conf`，证书由 init.d 自动导入 strongSwan。
+> 详见 `DEPLOY.md` §五之二与开头「1.1.03 打包层修复」。
 
 手动部署（不装 ipk，直接 scp 预编译二进制）：
 

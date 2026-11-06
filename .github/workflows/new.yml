@@ -13,15 +13,24 @@ jobs:
   build:
     name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
+    # continue-on-error 必须写在 job 级才生效；写在 matrix include 里只是普通变量。
+    continue-on-error: ${{ matrix.allow_failure || false }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - id: openwrt_24_ipk
-            label: OpenWrt 24.10 IPK (aarch64)
+            label: OpenWrt 24.10 IPK (aarch64_generic)
           - id: openwrt_25_apk
-            label: OpenWrt 25.12 APK (aarch64)
-            continue-on-error: true
+            label: OpenWrt 25.12 APK (aarch64_generic)
+            allow_failure: true
+          # 1.1.03 起同时用目标设备 SDK 出 aarch64_cortex-a53 包
+          - id: openwrt_24_ipk_a53
+            label: OpenWrt 24.10 IPK (aarch64_cortex-a53)
+            allow_failure: true
+          - id: openwrt_25_apk_a53
+            label: OpenWrt 25.12 APK (aarch64_cortex-a53)
+            allow_failure: true
 
     steps:
       - name: Install packages

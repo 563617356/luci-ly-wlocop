@@ -15,7 +15,7 @@
 #      留空 / auto 才自动。
 #   3) 幂等: 配置没变不改 UCI、不 reload 服务。
 #   4) VIP 必须与 LAN/WAN 直连网段错开, 否则 iOS 不装 utun 路由
-#      (详见 swanctl.conf 顶部说明)。
+#      (详见 /etc/swanctl/conf.d/wlocop.conf 顶部说明)。
 
 WLOC_LIB_VER=1
 
@@ -237,11 +237,26 @@ wloc_sync_firewall() {
 	printf '1\n'
 }
 
-# swanctl.conf 里四处地址跟随实际网络: id / dns / local_ts / addrs。
+# 1.1.03 起 wlocop 的 VPN 配置是 /etc/swanctl/conf.d/wlocop.conf 片段
+# (主 conf 属 strongswan-swanctl 包, 不能覆盖)。保留旧版兼容: 若装的是
+# 1.1.02 及更早版本、整份配置被写进主 conf, 仍继续同步那个文件。
+wloc_swanctl_conf() {
+	[ -n "${WLOC_SWANCTL_CONF:-}" ] && { printf '%s\n' "$WLOC_SWANCTL_CONF"; return 0; }
+	local f='/etc/swanctl/conf.d/wlocop.conf'
+	[ -f "$f" ] && { printf '%s\n' "$f"; return 0; }
+	if grep -qs 'wlocop_pool' /etc/swanctl/swanctl.conf 2>/dev/null; then
+		printf '%s\n' '/etc/swanctl/swanctl.conf'
+		return 0
+	fi
+	printf '%s\n' "$f"
+}
+
+# swanctl 配置里四处地址跟随实际网络: id / dns / local_ts / addrs。
 # 只替换纯 IP 形态的行, "id = wlocop" 之类非 IP 值不受影响。
 wloc_sync_swanctl() {
 	# WLOC_SWANCTL_CONF 可由调用方覆盖 (离线验证 / 非标准路径)
-	local f="${WLOC_SWANCTL_CONF:-/etc/swanctl/swanctl.conf}" vpn="$1" vip="$2" pool="$3" noreload="$4" b a
+	local f vpn="$1" vip="$2" pool="$3" noreload="$4" b a
+	f=$(wloc_swanctl_conf)
 	[ -f "$f" ] || { printf '0\n'; return 0; }
 	b=$(md5sum "$f" 2>/dev/null | cut -d' ' -f1)
 	sed -i \

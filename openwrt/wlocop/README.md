@@ -33,6 +33,12 @@ Makefile 按 OpenWrt 的 `$(ARCH)` **自动选择** Go 目标架构，一套 Mak
 
 > 仍可在 `make` 时手动覆盖：`make package/network/wlocop/compile V=s GO_ARCH=arm64`。
 > 也可用仓库根目录预编译二进制直接 `scp` 到路由器：`wlocop/wlocop_arm`（armv8l）、`wlocop/wlocop_arm64`（aarch64）。
+>
+> **1.1.03 起 Release 同时提供两种包架构**：`aarch64_generic`（armsr/armv8 SDK，虚拟机 / 通用 arm64 软路由）
+> 与 `aarch64_cortex-a53`（qualcommax SDK，ipq60xx / ipq807x 等真实路由器）。
+> 真机请选后者，无需再手工往 `/etc/apk/arch` 追加 `aarch64_generic`。
+> 注意这和上面的 `$(ARCH)` 是两回事：`$(ARCH)` 决定 Go 编译目标（都是 aarch64 → arm64），
+> 包名里的架构是 OpenWrt 的 `ARCH_PACKAGES`，由构建所用 SDK 的 target/subtarget 决定。
 
 ---
 

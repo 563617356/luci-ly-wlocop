@@ -71,6 +71,8 @@ jobs:
             echo "- 真实路由器（ImmortalWrt / OpenWrt 25.12、ipq60xx / ipq807x 等）请选文件名含"
             echo "  \`aarch64_cortex-a53\` 的包，无需再手工往 \`/etc/apk/arch\` 追加 \`aarch64_generic\`。"
             echo "- 虚拟机 / 通用 arm64 软路由等 aarch64_generic 设备继续用原来那套。"
+            echo "- .apk 主包文件名已补上架构后缀，例如 \`wlocop-1.1.03-r1_aarch64_cortex-a53.apk\`；"
+            echo "  改名只影响文件名，apk 的架构仍以包内 PKGINFO 为准，不影响安装。"
             echo "- LuCI 界面包为 ARCH=all，通用；两套 SDK 下同名，Release 只保留一份。"
             echo "- 其它架构: 在 .github/workflows/ 增加对应 .env (SDK 下载地址) 与矩阵项即可，"
             echo "  Makefile 会按 OpenWrt \$(ARCH) 自动选 GO_ARCH。"
@@ -219,6 +221,20 @@ jobs:
           fi
           cp sdk/bin/packages/*/wlocop/Packages* "$dist_dir"/ 2>/dev/null || true
           cp sdk/bin/packages/*/wlocop/APKINDEX* "$dist_dir"/ 2>/dev/null || true
+
+          # OpenWrt 25 的 .apk 文件名不含架构 (wlocop-1.1.03-r1.apk)，
+          # generic 与 cortex-a53 两套 SDK 会撞名，收集资产时后者会被当成重复丢掉。
+          # 给 wlocop 主包补上 ARCH_PACKAGES 后缀；LuCI 包是 ARCH=all，保持原名，
+          # 在收集阶段去重即可。改名不影响安装 —— apk 的架构写在 PKGINFO 里。
+          if [ "${PACKAGE_EXT}" = "apk" ]; then
+            for f in "$dist_dir"/wlocop-*.apk; do
+              [ -f "$f" ] || continue
+              case "$f" in
+                *_"${PACKAGE_ARCH}".apk) ;;
+                *) mv "$f" "${f%.apk}_${PACKAGE_ARCH}.apk" ;;
+              esac
+            done
+          fi
 
           {
             echo "Tag: ${{ needs.prepare.outputs.tag_name }}"

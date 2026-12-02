@@ -291,7 +291,81 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 - 仅拦截 `gs-loc.apple.com` / `gs-loc-cn.apple.com`。
 - CA 证书需手动在每台 iPhone 安装并完全信任。
 - 苹果未对 `gs-loc.apple.com` 做证书固定（Surge 模块可用即证明），MITM 技术可行。
-- **iOS 受信任资产版本**：苹果会随系统下发受信任资产，已知版本 `1014` 会使这类 `gs-loc` 网络定位改写失效（证书信任本身仍正常）。若升级系统后定位不再变化，请先核对系统版本与受信任资产版本，不要误判为服务故障；本项目不对该场景提供兼容保证。
+- **iOS 受信任资产版本**：已知版本 `1014` 会使这类 `gs-loc` 网络定位改写失效（证书信任本身仍正常）。若升级系统后定位不再变化，请先核对系统版本与受信任资产版本，不要误判为服务故障；规避方法见下节。
+
+### 规避「受信任资产 1014」
+
+苹果自 2026-11-04 前后通过 MobileAsset 下发 `PKITrustStore` 资产（`_ContentVersion = 1014`），新增了对 `gs-loc.apple.com` / `gs-loc-cn.apple.com` 的 AppleIssued 证书固定规则。它**不依赖系统大版本更新**，老系统同样会中招；而一旦设备已经升到 1014，屏蔽域名无法让它回退，必须先恢复出厂设置。
+
+下发端点（macOS 实证，iOS 使用同一套 MobileAsset 框架）：
+
+- `gdmf.apple.com/v2/assets` — 版本通告
+- `updates.cdn-apple.com` — 资产包下载
+
+**操作顺序（时间窗很关键）**
+
+1. 恢复出厂设置，回到旧的受信任资产版本（例如 1013）。
+2. **尽快**装好代理并导入下方规则、开启代理；恢复出厂后放任联网，很快会被静默升到 1014。
+3. 核对：设置 → 通用 → 关于本机 → 证书信任设置，「受信任资产版本」应停在旧值。
+4. 定期回该页面复查；一旦变成 1014，MITM 改写失效，需从第 1 步重来。
+
+Surge / Stash 规则：
+
+```text
+DOMAIN-SUFFIX,gdmf.apple.com,REJECT
+DOMAIN-SUFFIX,gdmf-ados.apple.com,REJECT
+DOMAIN-SUFFIX,mesu.apple.com,REJECT
+DOMAIN-SUFFIX,gsra.apple.com,REJECT
+DOMAIN-SUFFIX,xp.apple.com,REJECT
+DOMAIN-SUFFIX,updates.cdn-apple.com,REJECT
+DOMAIN-SUFFIX,updates-http.cdn-apple.com,REJECT
+DOMAIN-SUFFIX,appldnld.apple.com,REJECT
+DOMAIN-SUFFIX,secure-appldnld.apple.com,REJECT
+DOMAIN-SUFFIX,swcdn.apple.com,REJECT
+DOMAIN-SUFFIX,swscan.apple.com,REJECT
+DOMAIN-SUFFIX,swdist.apple.com,REJECT
+DOMAIN-SUFFIX,swdownload.apple.com,REJECT
+DOMAIN-SUFFIX,skl.apple.com,REJECT
+DOMAIN-SUFFIX,oscdn.apple.com,REJECT
+DOMAIN-SUFFIX,osrecovery.apple.com,REJECT
+DOMAIN-SUFFIX,wkms-public.apple.com,REJECT
+```
+
+Quantumult X / Loon 写法（放在 `[filter_local]` 段）：
+
+```text
+host,gdmf.apple.com,REJECT
+host,gdmf-ados.apple.com,REJECT
+host,mesu.apple.com,REJECT
+host,gsra.apple.com,REJECT
+host,xp.apple.com,REJECT
+host,updates.cdn-apple.com,REJECT
+host,updates-http.cdn-apple.com,REJECT
+host,appldnld.apple.com,REJECT
+host,secure-appldnld.apple.com,REJECT
+host,swcdn.apple.com,REJECT
+host,swscan.apple.com,REJECT
+host,swdist.apple.com,REJECT
+host,swdownload.apple.com,REJECT
+host,skl.apple.com,REJECT
+host,oscdn.apple.com,REJECT
+host,osrecovery.apple.com,REJECT
+host,wkms-public.apple.com,REJECT
+```
+
+建议额外补上 CDN 别名，避免走边缘节点绕过：
+
+```text
+DOMAIN-SUFFIX,gdmf.v.aaplimg.com,REJECT
+DOMAIN-SUFFIX,mesu.g.aaplimg.com,REJECT
+```
+
+**副作用与边界**
+
+- 这些域名同时承担系统/附加组件更新，屏蔽后设备将无法检查或安装系统更新（这也是目的）；通过 iPhone 给配对 Apple Watch 升级也会受影响。
+- 只能阻断**新下发**，不能降级已安装的 1014；所谓「刷新定位流程」救不了已升级的设备。
+- 社区反馈 iOS 27 正式版还有额外的 TLS/MITM 限制，单靠这组域名规则未必够用。
+- 该信息来自社区对下发通道的逆向验证，并非 Apple 官方行为保证；请以设备上「受信任资产版本」的实际读数为准。
 
 ## License
 

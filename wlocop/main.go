@@ -780,6 +780,9 @@ func main() {
 		case "elevation":
 			runElevationCli()
 			return
+		case "gpx":
+			runGPXCli()
+			return
 		}
 	}
 
@@ -788,11 +791,13 @@ func main() {
 	keyPath := flag.String("key", "/etc/wlocop/gs-loc.apple.com.key", "叶子证书私钥")
 	upstreamDNS := flag.String("upstream-dns", "1.1.1.1:53", "解析真实 Apple 用的上游 DNS, 绕过本机劫持")
 	settingsPath := flag.String("settings", "/etc/wlocop/settings.json", "坐标持久化文件路径")
+	routePath := flag.String("route", "/etc/wlocop/route.json", "GPX 轨迹持久化文件路径")
 	adminListen := flag.String("admin-listen", "127.0.0.1:8080", "管理 API 监听地址")
 	adminToken := flag.String("admin-token", "", "管理 API 访问令牌 (建议设置)")
 	flag.Parse()
 
 	st := newStore(*settingsPath)
+	routes := newRouteStore(*routePath)
 	up := makeUpstreamClient(*upstreamDNS)
 
 	// 管理 API (LuCI / 选点页状态查询), 独立监听
@@ -820,7 +825,7 @@ func main() {
 		},
 	}
 
-	mux := newHandler(st, up)
+	mux := newHandler(st, up, routes)
 
 	// 请求级诊断: 只要能看到 [req] 就说明 TLS 握手【成功】了; 只有 [tls] 没有 [req] 说明被拒。
 	// 用 UA 区分访问来源 (Safari vs locationd 这类系统守护进程)。
@@ -873,9 +878,16 @@ func tlsVerName(v uint16) string {
 //   - /wloc-ui/       选点页 (同源托管, 复用原 wloc 前端, fetch /wloc-settings/save)
 //   - /wloc-settings/save  写入/查询/清除目标坐标 (兼容原前端 JSON 协议)
 //   - /wloc-settings/elevation  查询 WGS-84 坐标的真实地形海拔 (best-effort)
+//   - /wloc-settings/gpx/*      GPX 导入 / 轨迹状态 / 播放控制
 //   - /clls/wloc     反向代理真实 Apple 并改写 WLOC 响应坐标
 //   - 其它路径        原样反向代理
-func newHandler(st *store, up *http.Client) http.Handler {
+//
+// routes 用可变参数是为了兼容既有测试；实际运行始终传入一个 routeStore。
+func newHandler(st *store, up *http.Client, routeStores ...*routeStore) http.Handler {
+	var routes *routeStore
+	if len(routeStores) > 0 {
+		routes = routeStores[0]
+	}
 	mux := http.NewServeMux()
 
 	// 选点页 (同源, 避免 CORS)
@@ -895,6 +907,18 @@ func newHandler(st *store, up *http.Client) http.Handler {
 		}
 		if strings.HasSuffix(r.URL.Path, "/wloc-settings/elevation") {
 			handleElevation(w, r)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wloc-settings/gpx/import") {
+			handleGPXImport(w, r, routes)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wloc-settings/gpx/status") {
+			handleGPXStatus(w, r, routes)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wloc-settings/gpx/control") {
+			handleGPXControl(w, r, routes)
 			return
 		}
 
@@ -923,9 +947,12 @@ func newHandler(st *store, up *http.Client) http.Handler {
 		if strings.Contains(r.URL.Path, "/clls/wloc") {
 			s := st.get()
 			if s.Enabled {
+				// 轨迹播放中：用当前时刻的插值坐标覆盖静态坐标。这是按需查询模式的关键——
+				// 不需要定时器推送，每次 iOS 查询都按真实经过时间取轨迹上的新位置。
+				lat, lon, alt, tracing := resolveWlocCoord(s, routes, time.Now())
 				dumpWlocResp("orig", body)
-				patched, changed, err := patchWloc(body, s.Latitude, s.Longitude,
-					s.horizontalAcc(), s.altitudeOrDefault(), s.verticalAcc())
+				patched, changed, err := patchWloc(body, lat, lon,
+					s.horizontalAcc(), alt, s.verticalAcc())
 				if err != nil {
 					log.Printf("[patch] 改写失败: %v", err)
 					// 诊断: 打印响应前若干字节 hex, 确认真实信封/格式
@@ -942,9 +969,12 @@ func newHandler(st *store, up *http.Client) http.Handler {
 					}
 					log.Printf("[patch] body[%d]=%s", len(diag), hex.EncodeToString(diag[:n]))
 				} else if changed {
+					if tracing {
+						log.Printf("[route] 轨迹注入 -> lat=%v lon=%v alt=%v (静态坐标 lat=%v lon=%v)",
+							lat, lon, alt, s.Latitude, s.Longitude)
+					}
 					log.Printf("[patch] 已改写 WLOC 定位 -> lat=%v lon=%v hacc=%d alt=%v vacc=%d",
-						s.Latitude, s.Longitude, s.horizontalAcc(),
-						s.altitudeOrDefault(), s.verticalAcc())
+						lat, lon, s.horizontalAcc(), alt, s.verticalAcc())
 					dumpWlocResp("patched", patched)
 					body = patched
 				} else {

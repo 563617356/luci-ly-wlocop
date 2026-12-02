@@ -124,6 +124,43 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
     </div>
   </div>
   <div class="card">
+    <h3>GPX 轨迹模拟</h3>
+    <div style="font-size:11px;color:var(--gray);margin-bottom:8px">导入 GPX 后按速度在轨迹上移动；iOS 每次查询都会取当前时刻的位置</div>
+    <div class="input-row" style="margin-bottom:8px">
+      <input type="file" id="gpxFile" accept=".gpx,application/gpx+xml,text/xml" style="flex:1;font-size:12px">
+      <button class="btn btn-sm btn-secondary" style="flex:none" onclick="importGPX()">导入</button>
+    </div>
+    <div class="input-row" style="margin-bottom:8px">
+      <label style="font-size:12px;color:var(--gray);flex:1">速度 (m/s)
+        <input type="number" id="gpxSpeed" value="10" min="0.1" step="0.5" style="width:100%;margin-top:4px">
+      </label>
+      <label style="font-size:12px;color:var(--gray);flex:1">推进方式
+        <select id="gpxTimeMode" style="width:100%;padding:8px;margin-top:4px;border:1px solid #d1d1d6;border-radius:8px;font-size:14px">
+          <option value="speed">按速度</option>
+          <option value="time">按 GPX 时间</option>
+        </select>
+      </label>
+      <label style="font-size:12px;color:var(--gray);flex:1">循环模式
+        <select id="gpxMode" style="width:100%;padding:8px;margin-top:4px;border:1px solid #d1d1d6;border-radius:8px;font-size:14px">
+          <option value="loop">循环</option>
+          <option value="pingpong">往返</option>
+          <option value="once">单次</option>
+        </select>
+      </label>
+    </div>
+    <div class="row" style="gap:6px">
+      <button class="btn btn-sm btn-primary" onclick="routeControl('play')">播放</button>
+      <button class="btn btn-sm btn-secondary" onclick="routeControl('pause')">暂停</button>
+      <button class="btn btn-sm btn-secondary" onclick="routeControl('resume')">继续</button>
+      <button class="btn btn-sm btn-secondary" onclick="routeControl('stop')">停止</button>
+      <button class="btn btn-sm btn-danger" onclick="routeControl('clear')">清空</button>
+    </div>
+    <div id="gpxStatus" style="font-size:12px;color:var(--gray);margin-top:10px">未导入轨迹</div>
+    <div style="background:#e5e5ea;border-radius:4px;height:6px;margin-top:6px;overflow:hidden">
+      <div id="gpxProgress" style="height:100%;width:0%;background:#0a84ff;transition:width .3s"></div>
+    </div>
+  </div>
+  <div class="card">
     <div class="fav-header">
       <h3>收藏的位置</h3>
       <button class="btn btn-sm btn-secondary" onclick="clearAllFav()" id="clearAllBtn" style="display:none">清空全部</button>
@@ -171,6 +208,107 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
   </div>
 </div>
 <script>
+// 轻量 i18n：静态文本映射到英文，动态 toast 通过包装函数翻译。
+// 切换语言会 reload 页面，避免反复替换文本节点后无法还原。
+const I18N_EN = {
+  'WLOC 虚拟定位': 'WLOC Virtual Location',
+  '请检查以下配置：': 'Check the following:',
+  '1. 已安装并启用 WLOC 定位模块': '1. WLOC module installed and enabled',
+  '2. MITM 已开启且信任证书': '2. MITM enabled and certificate trusted',
+  '3. MITM 主机名包含 gs-loc.apple.com': '3. MITM host includes gs-loc.apple.com',
+  '4. 当前网络已走代理': '4. Current network goes through the proxy',
+  '选择目标位置': 'Pick a location',
+  '点击地图或使用下方工具选择位置': 'Click the map or use the tools below',
+  '输入坐标系': 'Input datum',
+  '自动（跟随地图图层）': 'Auto (follows map layer)',
+  'WGS-84（GPS 原始）': 'WGS-84 (raw GPS)',
+  'GCJ-02（高德/腾讯）': 'GCJ-02 (Amap/Tencent)',
+  '海拔(m，可为负)': 'Altitude (m, may be negative)',
+  '查询真实海拔': 'Query real elevation',
+  '储存到设备': 'Save to device',
+  '收藏位置': 'Favorite',
+  '当前位置': 'My location',
+  'GPX 轨迹模拟': 'GPX Route Simulation',
+  '导入 GPX 后按速度在轨迹上移动；iOS 每次查询都会取当前时刻的位置': 'After import, the position moves along the route at the chosen speed; every iOS query picks up the current position',
+  '导入': 'Import',
+  '速度 (m/s)': 'Speed (m/s)', '推进方式': 'Advance mode',
+  '按速度': 'By speed', '按 GPX 时间': 'By GPX time',
+  '循环模式': 'Loop mode',
+  '循环': 'Loop', '往返': 'Ping-pong', '单次': 'Once',
+  '播放': 'Play', '暂停': 'Pause', '继续': 'Resume', '停止': 'Stop', '清空': 'Clear',
+  '未导入轨迹': 'No route imported',
+  '收藏的位置': 'Favorites',
+  '暂无收藏，选好位置后点击「收藏位置」': 'No favorites yet — pick a location and tap Favorite',
+  '清空全部': 'Clear all',
+  '当前生效坐标': 'Current effective coordinates',
+  '设备持久化数据 (wloc_settings)': 'Device persisted data (wloc_settings)',
+  '查询中...': 'Loading...', '刷新': 'Refresh', '清除数据': 'Clear data',
+  '粘贴地图链接': 'Paste map link', '解析': 'Parse',
+  '支持 Apple Maps · Google Maps · 高德 · 百度 · 坐标文本': 'Supports Apple Maps · Google Maps · Amap · Baidu · coordinate text',
+  '卫星': 'Satellite', '标准': 'Standard', '彩色': 'Voyager', '暗色': 'Dark', '高德': 'Amap',
+  '搜索': 'Search', '搜索地点': 'Search places', '收藏此位置': 'Favorite this location',
+  '保存': 'Save', '取消': 'Cancel', '请输入备注名称': 'Enter a name',
+  '模块未生效': 'Module inactive', '\\✓ 当前生效': '✓ Active',
+  '选好位置后点击「储存到设备」写入代理工具': 'Pick a location then tap Save to device',
+  '请先在地图上选择一个位置': 'Pick a location on the map first',
+  '已填入真实海拔 ': 'Filled real elevation ',
+  '海拔查询失败: ': 'Elevation query failed: ',
+  '海拔查询失败，请检查网络': 'Elevation query failed, check network',
+  '请先选择 GPX 文件': 'Select a GPX file first',
+  '导入失败: ': 'Import failed: ', '操作失败: ': 'Operation failed: ', '轨迹已': 'Route ',
+  '已导入 ': 'Imported ',
+  '\\✓ 坐标已写入设备，下次定位生效': '✓ Coordinates saved, effective at next query',
+  '\\✗ 储存失败 - 请检查模块配置': '✗ Save failed - check module config',
+  '定位失败: ': 'Location failed: ', '浏览器不支持定位': 'Geolocation not supported',
+  '获取位置中...': 'Locating...', '已获取当前位置': 'Got current location',
+  '请粘贴地图链接或坐标': 'Paste a map link or coordinates',
+  '无法解析坐标，请检查链接格式': 'Cannot parse coordinates, check link format',
+  '已解析: ': 'Parsed: ', '搜索中...': 'Searching...', '搜索失败': 'Search failed',
+  '未找到: ': 'Not found: ', '请输入地名': 'Enter a place name',
+  '已收藏: ': 'Favorited: ', '已删除: ': 'Deleted: ', '已清空所有收藏': 'All favorites cleared',
+  '已清除设备坐标': 'Device coordinates cleared',
+  '清除失败 - 请检查模块配置': 'Clear failed - check module config', '清除失败: ': 'Clear failed: '
+};
+let UI_LANG = 'zh';
+try {
+  UI_LANG = localStorage.getItem('wlocop_ui_lang') || ((navigator.language || '').toLowerCase().startsWith('zh') ? 'zh' : 'en');
+} catch (e) {}
+function t(s) { return UI_LANG === 'en' && I18N_EN[s] ? I18N_EN[s] : s; }
+function applyI18n() {
+  if (UI_LANG !== 'en') return;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  let n;
+  while ((n = walker.nextNode())) {
+    const p = n.parentElement;
+    if (p && (p.tagName === 'SCRIPT' || p.tagName === 'STYLE')) continue;
+    const raw = n.nodeValue;
+    if (!raw) continue;
+    const key = raw.trim();
+    if (I18N_EN[key]) n.nodeValue = raw.replace(key, I18N_EN[key]);
+  }
+  document.querySelectorAll('[placeholder]').forEach(el => {
+    const key = el.getAttribute('placeholder');
+    if (I18N_EN[key]) el.setAttribute('placeholder', I18N_EN[key]);
+  });
+  const _toast = toast;
+  toast = function (msg, ms) { return _toast(t(msg), ms); };
+}
+function initUiLang() {
+  const bar = document.createElement('div');
+  bar.style.cssText = 'text-align:right;padding:6px 12px;font-size:12px';
+  const sel = document.createElement('select');
+  sel.style.cssText = 'padding:4px;border:1px solid #d1d1d6;border-radius:6px';
+  sel.innerHTML = '<option value="zh">中文</option><option value="en">English</option>';
+  sel.value = UI_LANG;
+  sel.onchange = function () {
+    try { localStorage.setItem('wlocop_ui_lang', sel.value); } catch (e) {}
+    location.reload();
+  };
+  bar.appendChild(sel);
+  document.body.insertBefore(bar, document.body.firstChild);
+  applyI18n();
+}
+
 const SAVE_API = 'https://gs-loc.apple.com/wloc-settings/save';
 const FAV_KEY = 'wloc_favorites';
 let lat = 22.544577, lon = 113.94114;
@@ -222,6 +360,54 @@ function onDatumChange() {
 }
 
 const ELEVATION_API = SAVE_API.replace('/save', '/elevation');
+const GPX_API = SAVE_API.replace('/save', '/gpx');
+
+async function importGPX() {
+  const input = document.getElementById('gpxFile');
+  if (!input.files || !input.files[0]) { toast('请先选择 GPX 文件'); return; }
+  const speed = document.getElementById('gpxSpeed').value || '10';
+  const mode = document.getElementById('gpxMode').value;
+  try {
+    const text = await input.files[0].text();
+    const useTime = document.getElementById('gpxTimeMode').value === 'time' ? '1' : '0';
+    const r = await fetch(GPX_API + '/import?speed=' + encodeURIComponent(speed) + '&mode=' + mode + '&use_time=' + useTime, {
+      method:'POST', mode:'cors', headers:{'Content-Type':'application/gpx+xml'}, body:text
+    });
+    const d = await r.json();
+    if (!d.success) { toast('导入失败: ' + (d.error || '未知错误'), 3000); return; }
+    toast('已导入 ' + d.name + '（' + d.points + ' 点 / ' + Math.round(d.distance_m) + ' m）');
+    await refreshRouteStatus();
+    await routeControl('play');
+  } catch (e) { toast('导入失败: ' + e.message, 3000); }
+}
+
+async function routeControl(action) {
+  try {
+    const r = await fetch(GPX_API + '/control?action=' + encodeURIComponent(action), { method:'POST', mode:'cors' });
+    const d = await r.json();
+    if (!d.success) { toast('操作失败: ' + (d.error || '未知错误')); return; }
+    const labels = {play:'播放', pause:'暂停', resume:'继续', stop:'停止', clear:'清空'};
+    toast('轨迹已' + (labels[action] || action));
+    await refreshRouteStatus();
+  } catch (e) { toast('操作失败: ' + e.message); }
+}
+
+async function refreshRouteStatus() {
+  try {
+    const r = await fetch(GPX_API + '/status', { method:'GET', mode:'cors', cache:'no-store' });
+    const d = await r.json();
+    const box = document.getElementById('gpxStatus');
+    const bar = document.getElementById('gpxProgress');
+    if (!box || !bar) return;
+    if (!d.points) { box.textContent = '未导入轨迹'; bar.style.width = '0%'; return; }
+    const pct = Math.round((d.progress || 0) * 100);
+    bar.style.width = pct + '%';
+    const state = d.active ? (d.paused ? '已暂停' : (d.finished ? '已完成' : '播放中'))
+                           : (d.points ? '已停止' : '未导入');
+    box.textContent = state + ' · ' + d.name + ' · ' + d.points + ' 点 · '
+      + Math.round(d.distance_m) + ' m · ' + (d.speed_mps || 0).toFixed(1) + ' m/s · ' + pct + '%';
+  } catch (e) { /* 轮询静默失败, 避免刷屏 */ }
+}
 async function queryAltitude() {
   if (!selected) { toast('请先在地图上选择一个位置'); return; }
   try {
@@ -498,6 +684,9 @@ document.getElementById('favNameInput').addEventListener('keydown', e => { if(e.
 onDatumChange();
 renderFavs();
 queryActive();
+refreshRouteStatus();
+setInterval(refreshRouteStatus, 1000);
+initUiLang();
 </script>
 </body>
 </html>

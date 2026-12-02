@@ -59,6 +59,8 @@ wloc-op/
 │   ├── coordtransform_test.go # 纠偏正逆变换 / 境外透传 测试
 │   ├── elevation.go         # 地形海拔查询 (Open-Meteo 主 + OpenTopoData 兜底)
 │   ├── elevation_test.go    # 海拔查询 / 主备切换 / datum 转换 测试
+│   ├── gpx.go               # GPX 解析 + 按需轨迹插值 + 导入/状态/控制接口与 CLI
+│   ├── gpx_test.go          # GPX 解析 / 插值 / 循环模式 / 注入链路 测试
 │   ├── selectpage.go        # 内联的 Leaflet 选点页 HTML (提取自 wloc worker/src/page.js)
 │   ├── selectpage.html      # 选点页源文件 (供参考, 已被内联进 selectpage.go)
 │   └── go.mod
@@ -132,6 +134,16 @@ wlocop set --lat=39.9109 --lon=116.4038 --datum gcj02
 # 查询某坐标的真实地形海拔（best-effort，输出 JSON）
 wlocop elevation --lat=39.9087 --lon=116.3975
 
+# GPX 轨迹模拟：导入后按速度在轨迹上移动
+wlocop gpx import --file=/path/to/route.gpx --speed=10 --mode=loop
+wlocop gpx play                    # 开始 / 重播（导入后需 play 才生效）
+wlocop gpx pause                   # 暂停
+wlocop gpx resume                  # 继续
+wlocop gpx status                  # 看当前轨迹位置（JSON）
+wlocop gpx stop                    # 停止，但保留轨迹可重播
+wlocop gpx clear                   # 删除轨迹文件
+wlocop gpx import --file=/path/to/route.gpx --use-time  # 按 GPX 原始时间戳回放（忽略 --speed）
+
 wlocop get                     # 看当前生效值
 wlocop clear                   # 停用改写并删除持久化文件
 ```
@@ -192,6 +204,51 @@ wlocop clear                   # 停用改写并删除持久化文件
 ```
 
 数据源为 Open-Meteo Elevation API，失败时回退 OpenTopoData ASTER30M，均免费无需 API Key，单次超时 3 秒。两个源都不可用时返回 `{"success":false,"error":...}`，界面保留原值。这是 best-effort 辅助功能，查询失败不影响坐标改写；选点页和 LuCI 查询成功后会自动把结果填入海拔输入框。
+
+---
+
+## GPX 轨迹模拟
+
+WLOC 是**按需查询**协议：iOS 每次请求 `/clls/wloc` 时服务端才返回坐标。因此这里不需要在路由器上开定时器推送位置，而是在每次查询时按「播放起点 + 经过时间」在 GPX 折线上插值出当前坐标，注入 WLOC 响应。没有查询请求时时间照样流逝，位置按真实时间推进。
+
+**落地文件**：`/etc/wlocop/route.json`（与 `settings.json` 分开）。轨迹播放中时其坐标会覆盖静态坐标；`stop` 后回退到 `settings.json` 的值。轨迹**不会修改静态坐标本身**，两者互不干扰。
+
+### 用法
+
+- **选点页**（`/wloc-ui/`）：卡片「GPX 轨迹模拟」选文件 → 导入即自动播放；可设速度、推进方式、循环模式，实时显示进度。
+- **LuCI**：面板「GPX 轨迹模拟」粘贴 GPX XML → 导入并开始播放；同样支持播放/暂停/继续/停止/清空。
+- **CLI**：`wlocop gpx ...`（见上文「设置虚拟定位」）。
+
+### 推进方式
+
+| 方式 | 说明 |
+|---|---|
+| **按速度**（默认） | 经过时间 × 速度 = 已走距离，按大圆距离在折线上插值。界面/CLI 填的速度始终生效。 |
+| **按 GPX 时间** | GPX 点带 `<time>` 时，把经过时间映射到原始时间轴回放。需显式选「按 GPX 时间」或 CLI `--use-time`。 |
+
+### 循环模式
+
+- `loop`：走到终点后从头循环
+- `pingpong`：到终点后反向折返
+- `once`：走到终点停住（状态里 `finished:true`）
+
+解析兼容 GPX 1.0/1.1，优先级 `trkpt > rtept > wpt`，20 MB / 2000 顶点上限，坏点跳过。GPX 规范固定 WGS-84，导入时**不做 datum 纠偏**；若手里的 GPX 实际是 GCJ-02 导出的，需先自行转换。
+
+### HTTP 接口
+
+| 路径 | 方法 | 说明 |
+|---|---|---|
+| `/wloc-settings/gpx/import?speed=10&mode=loop&use_time=0` | POST | body 为 GPX XML；返回 `{success,name,points,distance_m,...}` |
+| `/wloc-settings/gpx/status` | GET | 返回 `{active,finished,paused,name,progress,lat,lon,altitude,...}` |
+| `/wloc-settings/gpx/control?action=play` | POST | `action` 可为 `play` / `pause` / `resume` / `stop` / `seek` / `clear`；`seek` 另需 `progress=0..1` |
+
+---
+
+## 多语言界面
+
+LuCI 与选点页都内置 `zh/en` 字典，默认跟随浏览器语言，也可在「运行状态」（LuCI）或页面顶部语言下拉（选点页）切换，选择存 localStorage。
+
+LuCI 原生 `_()` 依赖编译后的 po/lmo，而本包 `Build/Compile` 为空（未接 po 编译链），英文环境会退化成中文原文，因此这里用前端字典兜底。中文为默认语言，未翻译到的词条回退中文原文。
 
 ---
 

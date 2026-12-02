@@ -309,12 +309,16 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 3. 核对：设置 → 通用 → 关于本机 → 证书信任设置，「受信任资产版本」应停在旧值。
 4. 定期回该页面复查；一旦变成 1014，MITM 改写失效，需从第 1 步重来。
 
+下列规则已包含 CDN 别名（`gdmf.v.aaplimg.com` / `mesu.g.aaplimg.com`），避免请求走边缘节点绕过屏蔽。
+
 Surge / Stash 规则：
 
 ```text
 DOMAIN-SUFFIX,gdmf.apple.com,REJECT
+DOMAIN-SUFFIX,gdmf.v.aaplimg.com,REJECT
 DOMAIN-SUFFIX,gdmf-ados.apple.com,REJECT
 DOMAIN-SUFFIX,mesu.apple.com,REJECT
+DOMAIN-SUFFIX,mesu.g.aaplimg.com,REJECT
 DOMAIN-SUFFIX,gsra.apple.com,REJECT
 DOMAIN-SUFFIX,xp.apple.com,REJECT
 DOMAIN-SUFFIX,updates.cdn-apple.com,REJECT
@@ -335,8 +339,10 @@ Quantumult X / Loon 写法（放在 `[filter_local]` 段）：
 
 ```text
 host,gdmf.apple.com,REJECT
+host,gdmf.v.aaplimg.com,REJECT
 host,gdmf-ados.apple.com,REJECT
 host,mesu.apple.com,REJECT
+host,mesu.g.aaplimg.com,REJECT
 host,gsra.apple.com,REJECT
 host,xp.apple.com,REJECT
 host,updates.cdn-apple.com,REJECT
@@ -351,13 +357,6 @@ host,skl.apple.com,REJECT
 host,oscdn.apple.com,REJECT
 host,osrecovery.apple.com,REJECT
 host,wkms-public.apple.com,REJECT
-```
-
-建议额外补上 CDN 别名，避免走边缘节点绕过：
-
-```text
-DOMAIN-SUFFIX,gdmf.v.aaplimg.com,REJECT
-DOMAIN-SUFFIX,mesu.g.aaplimg.com,REJECT
 ```
 
 **副作用与边界**

@@ -122,12 +122,20 @@ wlocop set --lat=39.9042 --lon=116.4074
 # 低于海平面的负海拔是合法的
 wlocop set --lat=-33.8688 --lon=151.2093 --altitude=-58 --acc=5 --vacc=8
 
+# 从高德/腾讯地图复制的 GCJ-02 坐标：先纠偏成 WGS-84 再写入
+wlocop set --lat=39.9109 --lon=116.4038 --datum gcj02
+
 wlocop get                     # 看当前生效值
 wlocop clear                   # 停用改写并删除持久化文件
 ```
 
 写入的落地文件是 `/etc/wlocop/settings.json`，LuCI 界面与选点页
 （`/wloc-ui/`）改的都是这一份。
+
+**坐标系**：WLOC 响应按 WGS-84 解释经纬度，而国内地图（高德/腾讯）给出的点通常是 GCJ-02，
+直接写入会产生约 500 m 的系统性偏移。`--datum gcj02` 会先纠偏；`auto` 按中国大陆边界自动判定，
+港澳与境外坐标原样透传。选点页切到高德图层时会自动按 GCJ-02 解释。
+旧调用不传 `--datum` 时按 WGS-84 处理，行为不变。
 
 ---
 
@@ -140,6 +148,7 @@ wlocop clear                   # 停用改写并删除持久化文件
 | 参数 | 说明 | 缺省 |
 |---|---|---|
 | `lat` / `lon` | 经纬度，**必填** | — |
+| `datum` | 输入坐标系：`wgs84` / `gcj02` / `auto` | `wgs84` |
 | `accuracy` 或 `acc` | 水平精度（米） | 4 |
 | `altitude` | 海拔（米，**可为负**） | 480 |
 | `vertical_accuracy` 或 `vacc` | 垂直精度（米） | 10 |
@@ -201,6 +210,7 @@ uci commit dhcp && /etc/init.d/dnsmasq restart
 - 仅拦截 `gs-loc.apple.com` / `gs-loc-cn.apple.com`。
 - CA 证书需手动在每台 iPhone 安装并完全信任。
 - 苹果未对 `gs-loc.apple.com` 做证书固定（Surge 模块可用即证明），MITM 技术可行。
+- **iOS 受信任资产版本**：苹果会随系统下发受信任资产，已知版本 `1014` 会使这类 `gs-loc` 网络定位改写失效（证书信任本身仍正常）。若升级系统后定位不再变化，请先核对系统版本与受信任资产版本，不要误判为服务故障；本项目不对该场景提供兼容保证。
 
 ## License
 

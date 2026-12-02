@@ -165,6 +165,13 @@ return view.extend({
 		var hacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.accuracy != null ? coord.accuracy : 4) });
 		var alt = E('input', { 'class': 'cbi-input-text', 'value': String(coord.altitude != null ? coord.altitude : 480) });
 		var vacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.vertical_accuracy != null ? coord.vertical_accuracy : 10) });
+		// WLOC 响应按 WGS-84 解释坐标，而国内地图常给出 GCJ-02。
+		// 指定输入坐标系后由服务端统一转换，避免约 500 m 的系统性偏移。
+		var datum = E('select', { 'class': 'cbi-input-select' }, [
+			E('option', { 'value': 'wgs84' }, [ _('WGS-84（GPS 原始）') ]),
+			E('option', { 'value': 'gcj02' }, [ _('GCJ-02（高德/腾讯）') ]),
+			E('option', { 'value': 'auto' }, [ _('自动（中国大陆按 GCJ-02）') ])
+		]);
 		var coordMsg = E('span', {}, [ '' ]);
 
 		function withMsg(promise) {
@@ -207,7 +214,8 @@ return view.extend({
 				'-lon', lon.value,
 				'-acc', hacc.value,
 				'-altitude', alt.value,
-				'-vacc', vacc.value
+				'-vacc', vacc.value,
+				'-datum', datum.value
 			]));
 		}
 
@@ -241,6 +249,7 @@ return view.extend({
 			kvRow(_('当前状态'), label(coord.enabled, '已启用', '未启用')),
 			kvRow(_('纬度'), lat),
 			kvRow(_('经度'), lon),
+			kvRow(_('输入坐标系'), datum),
 			kvRow(_('水平精度 (米)'), hacc),
 			kvRow(_('海拔 (米，可为负)'), alt),
 			kvRow(_('垂直精度 (米)'), vacc),
@@ -250,7 +259,7 @@ return view.extend({
 				E('button', { 'class': 'cbi-button cbi-button-remove', 'click': clearCoord }, [ _('清除（停用定位）') ]), ' ',
 				coordMsg
 			])
-		], _('坐标请设在与你真实位置明显不同的地方, 否则验证时看不出变化。'));
+		], _('坐标请设在与你真实位置明显不同的地方, 否则验证时看不出变化。从高德/腾讯地图复制坐标时, 请把输入坐标系选为 GCJ-02。'));
 
 		// ---------- 4) 描述文件 / iOS 侧 ----------
 		var profileMsg = E('span', {}, [ '' ]);

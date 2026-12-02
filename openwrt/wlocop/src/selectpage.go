@@ -92,6 +92,17 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
   <div class="card">
     <h3>选择目标位置</h3>
     <div class="coords" id="coords">点击地图或使用下方工具选择位置</div>
+    <div class="input-row" style="align-items:center;margin-bottom:8px">
+      <label style="font-size:12px;color:var(--gray);flex:1">
+        输入坐标系
+        <select id="datumSel" onchange="onDatumChange()" style="width:100%;padding:8px;border:1px solid #d1d1d6;border-radius:8px;font-size:14px;margin-top:4px">
+          <option value="auto">自动（跟随地图图层）</option>
+          <option value="wgs84">WGS-84（GPS 原始）</option>
+          <option value="gcj02">GCJ-02（高德/腾讯）</option>
+        </select>
+      </label>
+      <div id="datumHint" style="flex:1;font-size:11px;color:var(--gray);line-height:1.4"></div>
+    </div>
     <div class="row">
       <button class="btn btn-primary" id="saveBtn" onclick="save()">储存到设备</button>
       <button class="btn btn-secondary" onclick="addFav()">收藏位置</button>
@@ -168,6 +179,7 @@ function switchLayer(name) {
   currentLayer = tiles[name];
   currentLayer.addTo(map);
   document.querySelectorAll('.layer-btn').forEach(b => b.classList.toggle('active', b.dataset.layer === name));
+  onDatumChange();
 }
 let marker = L.marker([lat, lon], {draggable:true}).addTo(map);
 
@@ -178,6 +190,21 @@ function setPos(newLat, newLon) {
   lat = newLat; lon = newLon; selected = true;
   marker.setLatLng([lat, lon]);
   document.getElementById('coords').textContent = '经度 ' + lon.toFixed(6) + '  纬度 ' + lat.toFixed(6);
+}
+
+// 高德底图是 GCJ-02，其余图层是 WGS-84。auto 模式跟随当前图层，
+// 服务端据此在写入 WLOC 前统一转成 WGS-84。
+function currentDatum() {
+  const v = document.getElementById('datumSel').value;
+  if (v !== 'auto') return v;
+  return currentLayer === tiles.amap ? 'gcj02' : 'wgs84';
+}
+function onDatumChange() {
+  const hint = document.getElementById('datumHint');
+  if (!hint) return;
+  hint.textContent = currentDatum() === 'gcj02'
+    ? '当前按 GCJ-02 解释（高德底图），保存时自动转为 WGS-84'
+    : '当前按 WGS-84 解释，坐标直接写入';
 }
 
 function moveTo(newLat, newLon, zoom) {
@@ -245,7 +272,7 @@ function confirmFav() {
   const name = document.getElementById('favNameInput').value.trim();
   if (!name) { toast('请输入备注名称'); return; }
   const favs = getFavs();
-  favs.push({ name, lon, lat, time: new Date().toISOString() });
+  favs.push({ name, lon, lat, datum: currentDatum(), time: new Date().toISOString() });
   saveFavs(favs);
   closeFavModal();
   renderFavs();
@@ -255,6 +282,10 @@ function confirmFav() {
 function loadFav(i) {
   const favs = getFavs();
   if (!favs[i]) return;
+  if (favs[i].datum) {
+    document.getElementById('datumSel').value = favs[i].datum;
+    onDatumChange();
+  }
   moveTo(favs[i].lat, favs[i].lon, 15);
   toast(favs[i].name + ' (' + favs[i].lon.toFixed(4) + ', ' + favs[i].lat.toFixed(4) + ')');
 }
@@ -321,7 +352,7 @@ async function save() {
   btn.textContent = '储存中...'; btn.disabled = true;
   showError(false);
   try {
-    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=25', {
+    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=25' + '&datum=' + currentDatum(), {
       method: 'GET', mode: 'cors', cache: 'no-store'
     });
     const d = await r.json();
@@ -407,6 +438,7 @@ document.getElementById('searchInput').addEventListener('keydown', e => { if(e.k
 document.getElementById('urlInput').addEventListener('keydown', e => { if(e.key==='Enter') parseUrl(); });
 document.getElementById('favNameInput').addEventListener('keydown', e => { if(e.key==='Enter') confirmFav(); });
 
+onDatumChange();
 renderFavs();
 queryActive();
 </script>

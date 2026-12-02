@@ -992,6 +992,11 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 		st.clear()
 		writeJSON(w, map[string]any{"success": true})
 	default: // save
+		datum, err := ParseDatum(q.Get("datum"))
+		if err != nil {
+			writeJSON(w, map[string]any{"success": false, "error": err.Error()})
+			return
+		}
 		lat := parseFloat(q.Get("lat"))
 		lon := parseFloat(q.Get("lon"))
 		hacc := parseInt(q.Get("accuracy"))
@@ -1005,6 +1010,12 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 		}
 		if lat == nil || lon == nil {
 			writeJSON(w, map[string]any{"success": false, "error": "missing lat/lon"})
+			return
+		}
+		// WLOC 响应中的经纬度按 WGS-84 解释，落盘前统一归一化。
+		wLat, wLon, err := ToWGS84(*lat, *lon, datum)
+		if err != nil {
+			writeJSON(w, map[string]any{"success": false, "error": err.Error()})
 			return
 		}
 		if hacc == nil {
@@ -1032,7 +1043,7 @@ func handleSave(w http.ResponseWriter, r *http.Request, st *store) {
 				"error": "accuracy out of range (0..100000)"})
 			return
 		}
-		st.set(*lat, *lon, *hacc, *alt, *vacc)
+		st.set(wLat, wLon, *hacc, *alt, *vacc)
 		writeJSON(w, map[string]any{"success": true})
 	}
 }
@@ -1120,9 +1131,18 @@ func runSetCli() {
 	hacc := fs.Int("acc", defaultHorizontalAccuracy, "水平精度(米)")
 	alt := fs.Float64("altitude", defaultAltitude, "海拔(米，可为负)")
 	vacc := fs.Int("vacc", defaultVerticalAccuracy, "垂直精度(米)")
+	datumStr := fs.String("datum", "wgs84", "输入坐标系: wgs84 / gcj02 / auto")
 	path := fs.String("settings", "/etc/wlocop/settings.json", "坐标文件路径")
 	if err := fs.Parse(os.Args[2:]); err != nil {
 		log.Fatalf("解析参数失败: %v", err)
+	}
+	datum, err := ParseDatum(*datumStr)
+	if err != nil {
+		log.Fatalf("坐标系参数错误: %v", err)
+	}
+	wLat, wLon, err := ToWGS84(*lat, *lon, datum)
+	if err != nil {
+		log.Fatalf("坐标转换失败: %v", err)
 	}
 	if *alt > 1e7 || *alt < -1e7 {
 		log.Fatalf("海拔超出范围 (-10000000..10000000): %v", *alt)
@@ -1134,9 +1154,9 @@ func runSetCli() {
 		log.Fatalf("水平精度超出范围 (0..100000): %v", *hacc)
 	}
 	s := newStore(*path)
-	s.set(*lat, *lon, *hacc, *alt, *vacc)
-	fmt.Printf("ok lat=%v lon=%v hacc=%v alt=%v vacc=%v\n",
-		*lat, *lon, *hacc, *alt, *vacc)
+	s.set(wLat, wLon, *hacc, *alt, *vacc)
+	fmt.Printf("ok lat=%v lon=%v hacc=%v alt=%v vacc=%v (input datum=%s, stored as wgs84)\n",
+		wLat, wLon, *hacc, *alt, *vacc, datum)
 }
 
 func runClearCli() {

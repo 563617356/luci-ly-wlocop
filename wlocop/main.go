@@ -777,6 +777,9 @@ func main() {
 		case "clear":
 			runClearCli()
 			return
+		case "elevation":
+			runElevationCli()
+			return
 		}
 	}
 
@@ -869,6 +872,7 @@ func tlsVerName(v uint16) string {
 // newHandler 构建 HTTP 处理器:
 //   - /wloc-ui/       选点页 (同源托管, 复用原 wloc 前端, fetch /wloc-settings/save)
 //   - /wloc-settings/save  写入/查询/清除目标坐标 (兼容原前端 JSON 协议)
+//   - /wloc-settings/elevation  查询 WGS-84 坐标的真实地形海拔 (best-effort)
 //   - /clls/wloc     反向代理真实 Apple 并改写 WLOC 响应坐标
 //   - 其它路径        原样反向代理
 func newHandler(st *store, up *http.Client) http.Handler {
@@ -884,9 +888,13 @@ func newHandler(st *store, up *http.Client) http.Handler {
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		// 1) 选点页写入坐标: 拦截 /wloc-settings/save, 不转发
+		// 1) 选点页写入坐标 / 查询海拔: 拦截, 不转发
 		if strings.HasSuffix(r.URL.Path, "/wloc-settings/save") {
 			handleSave(w, r, st)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, "/wloc-settings/elevation") {
+			handleElevation(w, r)
 			return
 		}
 

@@ -55,6 +55,10 @@ wloc-op/
 │   ├── main.go              # TLS 终结 + 反向代理 + patchWloc + 选点页托管 + get/set/clear CLI
 │   ├── main_test.go         # 改写逻辑 / genca 证书链 / 选点页协议 测试
 │   ├── cli_test.go          # CLI 坐标读写测试
+│   ├── coordtransform.go    # GCJ-02 <-> WGS-84 纠偏 (大陆多边形 + 港澳排除)
+│   ├── coordtransform_test.go # 纠偏正逆变换 / 境外透传 测试
+│   ├── elevation.go         # 地形海拔查询 (Open-Meteo 主 + OpenTopoData 兜底)
+│   ├── elevation_test.go    # 海拔查询 / 主备切换 / datum 转换 测试
 │   ├── selectpage.go        # 内联的 Leaflet 选点页 HTML (提取自 wloc worker/src/page.js)
 │   ├── selectpage.html      # 选点页源文件 (供参考, 已被内联进 selectpage.go)
 │   └── go.mod
@@ -125,6 +129,9 @@ wlocop set --lat=-33.8688 --lon=151.2093 --altitude=-58 --acc=5 --vacc=8
 # 从高德/腾讯地图复制的 GCJ-02 坐标：先纠偏成 WGS-84 再写入
 wlocop set --lat=39.9109 --lon=116.4038 --datum gcj02
 
+# 查询某坐标的真实地形海拔（best-effort，输出 JSON）
+wlocop elevation --lat=39.9087 --lon=116.3975
+
 wlocop get                     # 看当前生效值
 wlocop clear                   # 停用改写并删除持久化文件
 ```
@@ -168,6 +175,23 @@ wlocop clear                   # 停用改写并删除持久化文件
 ### `?action=clear`
 
 停用改写并删除 `settings.json`，返回 `{"success":true}`。
+
+---
+
+## 地形海拔查询
+
+`gs-loc.apple.com/wloc-settings/elevation`（选点页「查询真实海拔」按钮走这里；LuCI 走 `wlocop elevation` CLI）：
+
+| 参数 | 说明 | 缺省 |
+|---|---|---|
+| `lat` / `lon` | 经纬度，**必填** | — |
+| `datum` | 输入坐标系，同 save | `wgs84` |
+
+```json
+{"success":true,"altitude":44.4,"source":"open-meteo"}
+```
+
+数据源为 Open-Meteo Elevation API，失败时回退 OpenTopoData ASTER30M，均免费无需 API Key，单次超时 3 秒。两个源都不可用时返回 `{"success":false,"error":...}`，界面保留原值。这是 best-effort 辅助功能，查询失败不影响坐标改写；选点页和 LuCI 查询成功后会自动把结果填入海拔输入框。
 
 ---
 

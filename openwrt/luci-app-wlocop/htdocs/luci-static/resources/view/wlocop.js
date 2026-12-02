@@ -225,6 +225,35 @@ return view.extend({
 			});
 		}
 
+		// 地形海拔是 best-effort：两个公开 API 都失败时只提示，不改动输入框。
+		function queryAltitude() {
+			if (!numOk(lat.value) || !numOk(lon.value)) {
+				coordMsg.textContent = _('请先填写有效经纬度');
+				return Promise.resolve();
+			}
+			coordMsg.textContent = _('查询中…');
+			return fs.exec('/usr/bin/wlocop', [
+				'elevation',
+				'-lat', lat.value,
+				'-lon', lon.value,
+				'-datum', datum.value
+			]).then(function (res) {
+				try {
+					var d = JSON.parse((res && res.stdout) || '');
+					if (d.success) {
+						alt.value = d.altitude;
+						coordMsg.textContent = _('已填入真实海拔 ') + d.altitude + ' m (' + d.source + ')';
+					} else {
+						coordMsg.textContent = _('查询失败: ') + (d.error || '');
+					}
+				} catch (e) {
+					coordMsg.textContent = _('查询失败: 返回格式错误');
+				}
+			}).catch(function (e) {
+				coordMsg.textContent = _('查询失败: ') + (e && e.message ? e.message : e);
+			});
+		}
+
 		// 快捷预设带上各城市的典型海拔与精度，让"点一下就有合理值"。
 		// 海拔取城市中心大致高程；水平/垂直精度用上游默认值 4 / 10。
 		var presets = [
@@ -244,6 +273,10 @@ return view.extend({
 				}
 			}, [ p[0] ]);
 		}));
+		var altQueryBtn = E('button', {
+			'class': 'cbi-button',
+			'click': queryAltitude
+		}, [ _('按当前坐标查询真实海拔') ]);
 
 		var coordPanel = panel(_('虚拟定位坐标'), [
 			kvRow(_('当前状态'), label(coord.enabled, '已启用', '未启用')),
@@ -254,6 +287,7 @@ return view.extend({
 			kvRow(_('海拔 (米，可为负)'), alt),
 			kvRow(_('垂直精度 (米)'), vacc),
 			kvRow(_('快捷预设'), presetRow),
+			kvRow(_('地形海拔'), altQueryBtn),
 			E('div', { 'class': 'cbi-page-actions' }, [
 				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': saveCoord }, [ _('保存坐标') ]), ' ',
 				E('button', { 'class': 'cbi-button cbi-button-remove', 'click': clearCoord }, [ _('清除（停用定位）') ]), ' ',

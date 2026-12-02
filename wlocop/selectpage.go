@@ -103,6 +103,13 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
       </label>
       <div id="datumHint" style="flex:1;font-size:11px;color:var(--gray);line-height:1.4"></div>
     </div>
+    <div class="input-row" style="margin-bottom:8px;align-items:flex-end">
+      <label style="font-size:12px;color:var(--gray);flex:1">
+        海拔(m，可为负)
+        <input type="number" id="altAlt" value="480" step="0.1" style="width:100%;margin-top:4px">
+      </label>
+      <button class="btn btn-sm btn-secondary" style="flex:none" onclick="queryAltitude()">查询真实海拔</button>
+    </div>
     <div class="row">
       <button class="btn btn-primary" id="saveBtn" onclick="save()">储存到设备</button>
       <button class="btn btn-secondary" onclick="addFav()">收藏位置</button>
@@ -205,6 +212,25 @@ function onDatumChange() {
   hint.textContent = currentDatum() === 'gcj02'
     ? '当前按 GCJ-02 解释（高德底图），保存时自动转为 WGS-84'
     : '当前按 WGS-84 解释，坐标直接写入';
+}
+
+const ELEVATION_API = SAVE_API.replace('/save', '/elevation');
+async function queryAltitude() {
+  if (!selected) { toast('请先在地图上选择一个位置'); return; }
+  try {
+    const r = await fetch(ELEVATION_API + '?lat=' + lat + '&lon=' + lon + '&datum=' + currentDatum(), {
+      method: 'GET', mode: 'cors', cache: 'no-store'
+    });
+    const d = await r.json();
+    if (d.success) {
+      document.getElementById('altAlt').value = d.altitude;
+      toast('已填入真实海拔 ' + d.altitude + ' m（来源 ' + d.source + '）');
+    } else {
+      toast('海拔查询失败: ' + (d.error || '未知错误'), 3000);
+    }
+  } catch(e) {
+    toast('海拔查询失败，请检查网络', 3000);
+  }
 }
 
 function moveTo(newLat, newLon, zoom) {
@@ -352,7 +378,8 @@ async function save() {
   btn.textContent = '储存中...'; btn.disabled = true;
   showError(false);
   try {
-    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=25' + '&datum=' + currentDatum(), {
+    const alt = document.getElementById('altAlt').value;
+    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=25' + '&altitude=' + alt + '&datum=' + currentDatum(), {
       method: 'GET', mode: 'cors', cache: 'no-store'
     });
     const d = await r.json();

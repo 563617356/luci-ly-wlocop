@@ -33,9 +33,9 @@ func TestParseDatum(t *testing.T) {
 
 func TestIsInMainland(t *testing.T) {
 	cases := []struct {
-		name       string
-		lat, lon   float64
-		want       bool
+		name     string
+		lat, lon float64
+		want     bool
 	}{
 		{"北京", 39.9087, 116.3975, true},
 		{"上海", 31.2304, 121.4737, true},

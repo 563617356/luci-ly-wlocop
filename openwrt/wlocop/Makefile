@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=wlocop
-PKG_VERSION:=1.1.3
+PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 PKG_MAINTAINER:=563617356
 PKG_LICENSE:=MIT
@@ -50,16 +50,19 @@ define Package/wlocop
   SECTION:=net
   CATEGORY:=Network
   SUBMENU:=Web Servers/Proxies
-  TITLE:=Apple WLOC 网络定位改写服务
-  URL:=https://github.com/563617356
+  TITLE:=Apple WLOC 网络定位改写服务 (2.0 免装 CA)
+  URL:=https://github.com/563617356/luci-ly-wlocop
   DEPENDS:=+uhttpd
 endef
 
 define Package/wlocop/description
-  在 OpenWrt 路由器上自签 CA + TLS 终结 + 反向代理真实 Apple WLOC,
-  改写响应坐标实现 iOS 网络定位(WiFi/基站)虚拟定位。
-  纯 Go 标准库实现, 无运行时依赖 (CGO 关闭, 交叉编译即用)。
-  依赖本机 Go 工具链在 SDK 中编译; iPhone 需安装并完全信任路由器 CA。
+  OpenWrt 路由器端 Apple WLOC 网络定位虚拟定位服务 (2.0)。
+  基于 CVE-2026-114015 畸形叶证书绕过 + 真实源站证书链:
+  iPhone 无需安装/信任任何 CA、无需 VPN/代理 App,
+  由 dnsmasq 劫持 5 个 Apple 定位域名到本机, TLS 终结后转发真实源站
+  并改写 /clls/wloc 响应坐标 (支持海拔/精度/GCJ-02 纠偏/随机扰动/GPX 轨迹)。
+  纯 Go 标准库实现, 无运行时依赖 (CGO 关闭)。
+  仅适用于尚未修复 CVE-2026-114015 的 iOS/iPadOS。
 endef
 
 define Build/Prepare
@@ -77,8 +80,6 @@ endef
 define Package/wlocop/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/wlocop $(1)/usr/bin/wlocop
-	# 重新生成描述文件 / 重新签发 CA 的辅助脚本 (LuCI 界面通过 rpcd file.exec 调用)
-	$(INSTALL_BIN) ./files/usr/bin/wlocop-reissue $(1)/usr/bin/wlocop-reissue
 
 	$(INSTALL_DIR) $(1)/etc/wlocop
 	$(INSTALL_DIR) $(1)/etc/config
@@ -89,11 +90,6 @@ define Package/wlocop/install
 
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/40_wlocop $(1)/etc/uci-defaults/40_wlocop
-
-	# strongSwan IKEv2 服务端配置: iPhone 必须连上原生 VPN, locationd 才会信任
-	# 自签 CA (详见 DEPLOY.md §九)。此前遗漏导致打包固件完全没有这份配置。
-	$(INSTALL_DIR) $(1)/etc/swanctl
-	$(INSTALL_CONF) ./files/etc/swanctl/swanctl.conf $(1)/etc/swanctl/swanctl.conf
 endef
 
 $(eval $(call BuildPackage,wlocop))

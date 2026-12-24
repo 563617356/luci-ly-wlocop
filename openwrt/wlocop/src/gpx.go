@@ -66,8 +66,8 @@ type rawGPXPoint struct {
 }
 
 type gpxDocument struct {
-	XMLName xml.Name `xml:"gpx"`
-	Name    string   `xml:"name"`
+	XMLName  xml.Name `xml:"gpx"`
+	Name     string   `xml:"name"`
 	Metadata struct {
 		Name string `xml:"name"`
 	} `xml:"metadata"`
@@ -295,11 +295,11 @@ func applyMode(t float64, mode string) (float64, bool) {
 type routeState struct {
 	Route      routeData `json:"route"`
 	SpeedMps   float64   `json:"speed_mps"`
-	Mode       string    `json:"mode"`       // once / loop / pingpong
+	Mode       string    `json:"mode"`         // once / loop / pingpong
 	UseGPXTime bool      `json:"use_gpx_time"` // 按 GPX 原始时间推进而非固定速度
-	StartedAt  int64     `json:"started_at"`  // UnixNano；0 表示未播放
-	PausedAt   int64     `json:"paused_at"`   // UnixNano；0 表示未暂停
-	PausedNS   int64     `json:"paused_ns"`   // 累计暂停时长(ns)
+	StartedAt  int64     `json:"started_at"`   // UnixNano；0 表示未播放
+	PausedAt   int64     `json:"paused_at"`    // UnixNano；0 表示未暂停
+	PausedNS   int64     `json:"paused_ns"`    // 累计暂停时长(ns)
 }
 
 func (rs *routeState) active() bool {

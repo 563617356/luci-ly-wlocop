@@ -13,26 +13,28 @@ var WLOC_I18N = {
 	en: {
 		' 次': ' times',
 		' 点': ' points',
-		'127.0.0.1:8080 仅本机; 暴露到 LAN 前务必设置 admin_token': '127.0.0.1:8080 local only; set admin_token before exposing to LAN',
 		'GCJ-02（高德/腾讯）': 'GCJ-02 (Amap/Tencent)',
 		'GPX 轨迹模拟': 'GPX Route Simulation',
 		'TLS 握手失败': 'TLS handshake failures',
-		'VPN 服务端': 'VPN server',
-		'VPN 服务端地址 (IKEv2)': 'VPN server address (IKEv2)',
-		'VPN 账号': 'VPN account',
 		'WGS-84（GPS 原始）': 'WGS-84 (raw GPS)',
+		'WLOC 2.0 虚拟定位': 'WLOC 2.0 Virtual Location',
 		'WLOC 改写命中': 'WLOC rewrites',
-		'WLOC 虚拟定位': 'WLOC Virtual Location',
-		'iOS 描述文件 / IKEv2 VPN': 'iOS Profile / IKEv2 VPN',
-		'strongSwan (IKEv2 VPN)': 'strongSwan (IKEv2 VPN)',
-		'strongSwan 未运行: iPhone 不连 VPN 就不会信任自签 CA, WLOC 改写不会生效。': 'strongSwan is not running: without the iPhone VPN the self-signed CA is not trusted, so WLOC rewriting will not work.',
+		'MITM 握手成功': 'MITM handshakes OK',
+		'运行中': 'running',
+		'未运行': 'not running',
+		'已启用': 'enabled',
+		'未启用': 'disabled',
+		'查询中…': 'Querying…',
+		'查询失败: ': 'Query failed: ',
+		'格式错误': 'Invalid format',
+		'admin 选点页': 'Admin picker page',
 		'wlocop 服务': 'wlocop service',
-		'「重新生成描述文件」沿用现有证书, iPhone 已信任则无需重装; 「重新签发 CA」会让旧根证书失效': 'Regenerate profile reuses the existing certificate (no reinstall if trusted); Reissue CA invalidates the old root certificate',
+		'「重新加载」会让服务重读配置并重启进程；保存坐标无需重启，即时生效。': 'Reload restarts the process and re-reads config; saving coordinates takes effect immediately without restart.',
 		'上海人民广场': 'Shanghai People\'s Square',
 		'上游 DNS': 'Upstream DNS',
-		'仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写 WLOC 坐标” 即表示成功': 'Latest 60 log lines containing wlocop; "[patch] rewrote WLOC coordinates" means success',
+		'仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写” 即表示改写成功': 'Latest 60 log lines containing wlocop; "[patch] 已改写" means a successful rewrite',
 		'保存坐标': 'Save coordinates',
-		'修改监听地址 / 上游 DNS 后需点击下方「重启 wlocop」才生效': 'After changing the listen address or upstream DNS, click Restart wlocop below to apply',
+		'修改监听地址 / 上游 DNS 后需点击下方「重启 wlocop」才生效': 'After changing listen address / upstream DNS, click Reload wlocop below to apply',
 		'停止': 'Stop',
 		'关闭后不拦截/改写 WLOC 响应': 'When disabled, WLOC responses are not intercepted or rewritten',
 		'刷新': 'Refresh',
@@ -67,32 +69,31 @@ var WLOC_I18N = {
 		'循环': 'Loop',
 		'循环模式': 'Loop mode',
 		'快捷预设': 'Quick presets',
-		'手机连接的地址 (dnsmasq 已把 gs-loc 劫持到此, 通常是 :443)': 'Address your phone connects to (dnsmasq redirects gs-loc here, usually :443)',
+		'手机连接的地址 (dnsmasq 已把 5 个定位域名劫持到此, 通常是 :443)': 'Address phones connect to (dnsmasq hijacks the 5 location domains here, usually :443)',
 		'执行中…': 'Running…',
 		'按当前坐标查询真实海拔': 'Query real elevation for current coordinates',
-		'描述文件下载地址': 'Profile download URL',
-		'握手失败多但从未改写成功 = iPhone 尚未连上 VPN 或未开启证书完全信任。': 'Many handshake failures but no successful rewrite = the iPhone has not connected to the VPN or has not enabled full certificate trust.',
+		'按速度': 'By speed',
+		'按 GPX 时间': 'By GPX time',
 		'播放': 'Play',
 		'播放中': 'Playing',
 		'暂停': 'Pause',
 		'服务配置': 'Service configuration',
 		'未导入轨迹': 'No route imported',
-		'本机 LAN IP, 写入 iOS 描述文件。改了 LAN IP 必须重新生成描述文件, 否则 iPhone VPN 连不上': 'LAN IP of this device, written into the iOS profile. Regenerate the profile after changing the LAN IP, otherwise the iPhone VPN cannot connect',
-		'查询中…': 'Querying…',
-		'查询失败: ': 'Query failed: ',
-		'查询失败: 返回格式错误': 'Query failed: invalid response format',
-		'格式错误': 'Invalid format',
 		'水平精度 (米)': 'Horizontal accuracy (m)',
 		'水平精度必须是非负整数（米）': 'Horizontal accuracy must be a non-negative integer (m)',
 		'海拔 (米，可为负)': 'Altitude (m, may be negative)',
 		'海拔必须是有效数字，可为负数': 'Altitude must be a valid number (negative allowed)',
+		'随机扰动半径 (米，0=关闭)': 'Random jitter radius (m, 0=off)',
+		'扰动半径必须是非负数字（米）': 'Jitter radius must be a non-negative number (m)',
 		'清空轨迹': 'Clear route',
 		'清除（停用定位）': 'Clear (disable location)',
 		'状态读取失败': 'Could not read status',
-		'留空则管理 API 不校验 (仅建议配合 127.0.0.1 监听)': 'Leave empty to disable admin API auth (only recommended with 127.0.0.1 binding)',
+		'留空则 /admin/* 管理 API 不校验令牌': 'Leave empty to disable token auth for /admin/* API',
 		'监听地址': 'Listen address',
+		'可选 HTTP 代理监听': 'Optional HTTP proxy listen',
 		'管理 API 令牌': 'Admin API token',
 		'管理 API 监听': 'Admin API listen',
+		'选点页 / 设置 API 监听 (iPhone Safari 访问 http://<LAN IP>:<端口>/)': 'Picker page / settings API listen (iPhone Safari opens http://<LAN IP>:<port>/)',
 		'粘贴 GPX XML': 'Paste GPX XML',
 		'纬度': 'Latitude',
 		'经度': 'Longitude',
@@ -100,9 +101,8 @@ var WLOC_I18N = {
 		'继续': 'Resume',
 		'自动（中国大陆按 GCJ-02）': 'Auto (GCJ-02 in mainland China)',
 		'虚拟定位坐标': 'Virtual coordinates',
-		'解析真实 Apple 用的 DNS, 必须绕过本机劫持 (例如 1.1.1.1:53)': 'DNS used to resolve the real Apple host; must bypass local hijacking (e.g. 1.1.1.1:53)',
-		'证书': 'Certificate',
-		'该机制依赖 Apple 尚未封堵的行为, 仅 iOS ≤ 27 beta5 有效, 后续版本失效属正常。': 'This relies on behavior Apple has not blocked yet; works only on iOS <= 27 beta5, later versions may fail.',
+		'解析真实源站用的上游 DNS, 必须绕过本机 dnsmasq 劫持 (例如 1.1.1.1:53)': 'DNS used to resolve the real origin; must bypass local dnsmasq hijack (e.g. 1.1.1.1:53)',
+		'HTTP CONNECT 代理 (Wi-Fi 手动代理 / Surge 等链式代理); 留空关闭': 'HTTP CONNECT proxy (Wi-Fi manual proxy / Surge chains); empty disables',
 		'请先填写有效经纬度': 'Enter valid latitude and longitude first',
 		'请先粘贴 GPX 内容': 'Paste GPX content first',
 		'读取中…': 'Loading…',
@@ -112,12 +112,12 @@ var WLOC_I18N = {
 		'运行状态': 'Service status',
 		'速度 (m/s)': 'Speed (m/s)',
 		'推进方式': 'Advance mode',
-		'按速度': 'By speed',
-		'按 GPX 时间': 'By GPX time',
-		'重启 wlocop': 'Restart wlocop',
-		'重新生成描述文件': 'Regenerate profile',
-		'重新签发 CA（需重装描述文件）': 'Reissue CA (profile reinstall required)',
-		'界面语言': 'Interface language'
+		'重启 wlocop': 'Reload wlocop',
+		'界面语言': 'Interface language',
+		'安全提示: 仅适用于尚未修复 CVE-2026-114015 的 iOS/iPadOS（27.3.1 / 18.7.13 / 17.7.12 起已修复不可用）；选点页无鉴权，请勿把 admin 端口暴露到公网。': 'Security: only works on iOS/iPadOS without the CVE-2026-114015 fix (patched since 27.3.1 / 18.7.13 / 17.7.12); the picker page has no auth — never expose the admin port to the internet.',
+		'当前为对照组调试模式：发送的是可解析自签证书，正常系统会拒绝，改写不会生效。': 'Control/debug mode is on: a parseable self-signed certificate is sent; normal devices reject it, so rewriting will not work.',
+		'尚无 MITM 握手记录：确认 dnsmasq 已劫持 5 个定位域名，或 iPhone 已把 Wi-Fi 代理指向本机 8463。': 'No MITM handshakes yet: check dnsmasq hijacks the 5 location domains, or set the iPhone Wi-Fi proxy to this router on 8463.',
+		'有 MITM 握手但从未改写成功：确认已保存目标坐标、请求路径为 /clls/wloc，且系统未修复 CVE。': 'MITM handshakes seen but no successful rewrite: check a target is saved, the path is /clls/wloc, and the OS is unpatched.'
 	}
 };
 
@@ -143,7 +143,7 @@ function parseCoord(raw) {
 	// 水平 4、垂直 10、海拔 480。altitude 缺省给 480 而不是 0——
 	// 0 是"海拔为零"的合法值，不能拿来当默认值。
 	return { latitude: 0, longitude: 0, accuracy: 4,
-		altitude: 480, vertical_accuracy: 10, enabled: false };
+		altitude: 480, vertical_accuracy: 10, randomRadius: 0, enabled: false };
 }
 
 // fs.exec 的返回值在不同 LuCI 版本里可能是字符串或 {code,stdout},
@@ -199,42 +199,42 @@ return view.extend({
 			uci.load('wlocop'),
 			runCmd('/usr/bin/wlocop', ['get']),
 			runCmd('/usr/bin/pgrep', ['-f', '/usr/bin/wlocop']),
-			runCmd('/usr/bin/pgrep', ['charon']),
-			runCmd('/sbin/logread', ['-e', 'wlocop']),
-			fs.stat('/etc/wlocop/ca.crt').catch(function () { return null; })
+			runCmd('/sbin/logread', ['-e', 'wlocop'])
 		]);
 	},
 
 	render: function (data) {
 		var coord = parseCoord(text(data[1]));
-		var self = this;
+		var wlocopRunning = outLines(data[2]).length > 0;
+		var logLines = outLines(data[3]);
+		var mitmOk = logLines.filter(function (l) { return l.indexOf('握手成功') >= 0; }).length;
+		var patchOk = logLines.filter(function (l) { return l.indexOf('[patch] 已改写') >= 0; }).length;
+		var handshakeErr = logLines.filter(function (l) { return l.indexOf('TLS 握手失败') >= 0; }).length;
+		var controlOn = String(uci.get('wlocop', '@wlocop[0]', 'control') || '0') === '1';
+		var adminListenVal = String(uci.get('wlocop', '@wlocop[0]', 'admin_listen') || '0.0.0.0:8080');
+		var adminPort = (adminListenVal.match(/:(\d+)\s*$/) || [])[1] || '8080';
+		var host = (window.location && window.location.hostname) ? window.location.hostname : 'router';
+		var uiURL = 'http://' + host + ':' + adminPort + '/';
 
 		// ---------- 1) 服务配置 (UCI) ----------
-		var m = new form.Map('wlocop', L('WLOC 虚拟定位'));
+		var m = new form.Map('wlocop', L('WLOC 2.0 虚拟定位'));
 
 		var svc = m.section(form.TypedSection, 'wlocop', L('服务配置'),
 			L('修改监听地址 / 上游 DNS 后需点击下方「重启 wlocop」才生效'));
 		svc.anonymous = true;
 		svc.option(form.Flag, 'enabled', L('启用服务'), L('关闭后不拦截/改写 WLOC 响应'));
 		svc.option(form.Value, 'listen', L('监听地址'),
-			L('手机连接的地址 (dnsmasq 已把 gs-loc 劫持到此, 通常是 :443)'));
+			L('手机连接的地址 (dnsmasq 已把 5 个定位域名劫持到此, 通常是 :443)'));
+		svc.option(form.Value, 'proxy_listen', L('可选 HTTP 代理监听'),
+			L('HTTP CONNECT 代理 (Wi-Fi 手动代理 / Surge 等链式代理); 留空关闭'));
 		svc.option(form.Value, 'upstream_dns', L('上游 DNS'),
-			L('解析真实 Apple 用的 DNS, 必须绕过本机劫持 (例如 1.1.1.1:53)'));
+			L('解析真实源站用的上游 DNS, 必须绕过本机 dnsmasq 劫持 (例如 1.1.1.1:53)'));
 		svc.option(form.Value, 'admin_listen', L('管理 API 监听'),
-			L('127.0.0.1:8080 仅本机; 暴露到 LAN 前务必设置 admin_token'));
+			L('选点页 / 设置 API 监听 (iPhone Safari 访问 http://<LAN IP>:<端口>/)'));
 		svc.option(form.Value, 'admin_token', L('管理 API 令牌'),
-			L('留空则管理 API 不校验 (仅建议配合 127.0.0.1 监听)'));
-		svc.option(form.Value, 'vpn_server', L('VPN 服务端地址 (IKEv2)'),
-			L('本机 LAN IP, 写入 iOS 描述文件。改了 LAN IP 必须重新生成描述文件, 否则 iPhone VPN 连不上'));
+			L('留空则 /admin/* 管理 API 不校验令牌'));
 
 		// ---------- 2) 运行状态 ----------
-		var wlocopRunning = outLines(data[2]).length > 0;
-		var charonRunning = outLines(data[3]).length > 0;
-		var logLines = outLines(data[4]);
-		var patchCount = logLines.filter(function (l) { return l.indexOf('[patch]') >= 0; }).length;
-		var handshakeErrors = logLines.filter(function (l) { return l.indexOf('TLS handshake error') >= 0; }).length;
-		var caExists = !!data[5];
-
 		var svcMsg = E('span', {}, [ '' ]);
 
 		function doCtl(action) {
@@ -249,36 +249,46 @@ return view.extend({
 
 		var statusNodes = [
 			kvRow(L('wlocop 服务'), label(wlocopRunning, '运行中', '未运行')),
-			kvRow(L('strongSwan (IKEv2 VPN)'), label(charonRunning, 'charon 运行中', 'charon 未运行')),
-			kvRow(L('证书'), label(caExists, 'CA 已生成', 'CA 缺失, 需重新签发')),
+			kvRow(L('MITM 握手成功'), E('span', {
+				'class': 'label ' + (mitmOk > 0 ? 'success' : 'warning')
+			}, [ String(mitmOk) + L(' 次') ])),
 			kvRow(L('WLOC 改写命中'), E('span', {
-				'class': 'label ' + (patchCount > 0 ? 'success' : 'warning')
-			}, [ String(patchCount) + L(' 次') ])),
+				'class': 'label ' + (patchOk > 0 ? 'success' : 'warning')
+			}, [ String(patchOk) + L(' 次') ])),
 			kvRow(L('TLS 握手失败'), E('span', {
-				'class': 'label ' + (handshakeErrors > 0 ? 'warning' : 'success')
-			}, [ String(handshakeErrors) + L(' 次') ]))
+				'class': 'label ' + (handshakeErr > 0 ? 'warning' : 'success')
+			}, [ String(handshakeErr) + L(' 次') ])),
+			kvRow(L('admin 选点页'), E('span', {}, [
+				E('a', { 'href': uiURL, 'target': '_blank', 'rel': 'noreferrer' }, [ uiURL ])
+			])),
+			E('div', { 'class': 'cbi-page-actions' }, [
+				E('button', { 'class': 'cbi-button cbi-button-reload', 'click': function () { doCtl('restart'); } },
+					[ L('重启 wlocop') ]), ' ',
+				E('button', { 'class': 'cbi-button', 'click': function () { doCtl('start'); } },
+					[ L('启动') ]), ' ',
+				E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function () { doCtl('stop'); } },
+					[ L('停止') ]), ' ',
+				svcMsg
+			])
 		];
 
-		statusNodes.push(E('div', { 'class': 'cbi-page-actions' }, [
-			E('button', { 'class': 'cbi-button cbi-button-reload', 'click': function () { doCtl('restart'); } },
-				[ L('重启 wlocop') ]), ' ',
-			E('button', { 'class': 'cbi-button', 'click': function () { doCtl('start'); } },
-				[ L('启动') ]), ' ',
-			E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function () { doCtl('stop'); } },
-				[ L('停止') ]), ' ',
-			svcMsg
+		if (controlOn) {
+			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				L('当前为对照组调试模式：发送的是可解析自签证书，正常系统会拒绝，改写不会生效。')
+			]));
+		}
+		if (wlocopRunning && mitmOk === 0) {
+			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				L('尚无 MITM 握手记录：确认 dnsmasq 已劫持 5 个定位域名，或 iPhone 已把 Wi-Fi 代理指向本机 8463。')
+			]));
+		} else if (mitmOk > 0 && patchOk === 0) {
+			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+				L('有 MITM 握手但从未改写成功：确认已保存目标坐标、请求路径为 /clls/wloc，且系统未修复 CVE。')
+			]));
+		}
+		statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
+			L('安全提示: 仅适用于尚未修复 CVE-2026-114015 的 iOS/iPadOS（27.3.1 / 18.7.13 / 17.7.12 起已修复不可用）；选点页无鉴权，请勿把 admin 端口暴露到公网。')
 		]));
-
-		if (!charonRunning) {
-			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
-				L('strongSwan 未运行: iPhone 不连 VPN 就不会信任自签 CA, WLOC 改写不会生效。')
-			]));
-		}
-		if (patchCount === 0 && handshakeErrors > 0) {
-			statusNodes.push(E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
-				L('握手失败多但从未改写成功 = iPhone 尚未连上 VPN 或未开启证书完全信任。')
-			]));
-		}
 
 		var langSel = E('select', { 'class': 'cbi-input-select', 'change': function (ev) {
 			var v = ev && ev.target ? ev.target.value : 'zh';
@@ -294,13 +304,13 @@ return view.extend({
 
 		// ---------- 3) 虚拟坐标 ----------
 		// 默认值与上游 OpenHRTT/wloc 的 AppWLocLockParameters 一致：
-		// 水平 4、垂直 10、海拔 480。旧版本只有"精度 25"一个概念，
-		// 现按 Apple WLOC 的字段拆成水平/垂直两个。
+		// 水平 4、垂直 10、海拔 480。
 		var lat = E('input', { 'class': 'cbi-input-text', 'value': String(coord.latitude != null ? coord.latitude : '') });
 		var lon = E('input', { 'class': 'cbi-input-text', 'value': String(coord.longitude != null ? coord.longitude : '') });
 		var hacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.accuracy != null ? coord.accuracy : 4) });
 		var alt = E('input', { 'class': 'cbi-input-text', 'value': String(coord.altitude != null ? coord.altitude : 480) });
 		var vacc = E('input', { 'class': 'cbi-input-text', 'value': String(coord.vertical_accuracy != null ? coord.vertical_accuracy : 10) });
+		var radius = E('input', { 'class': 'cbi-input-text', 'value': String(coord.randomRadius != null ? coord.randomRadius : 0) });
 		// WLOC 响应按 WGS-84 解释坐标，而国内地图常给出 GCJ-02。
 		// 指定输入坐标系后由服务端统一转换，避免约 500 m 的系统性偏移。
 		var datum = E('select', { 'class': 'cbi-input-select' }, [
@@ -344,6 +354,10 @@ return view.extend({
 				coordMsg.textContent = L('垂直精度必须是非负整数（米）');
 				return Promise.resolve();
 			}
+			if (!numOk(radius.value) || Number(radius.value) < 0) {
+				coordMsg.textContent = L('扰动半径必须是非负数字（米）');
+				return Promise.resolve();
+			}
 			return withMsg(fs.exec('/usr/bin/wlocop', [
 				'set',
 				'-lat', lat.value,
@@ -351,6 +365,7 @@ return view.extend({
 				'-acc', hacc.value,
 				'-altitude', alt.value,
 				'-vacc', vacc.value,
+				'-random-radius', radius.value,
 				'-datum', datum.value
 			]));
 		}
@@ -422,6 +437,7 @@ return view.extend({
 			kvRow(L('水平精度 (米)'), hacc),
 			kvRow(L('海拔 (米，可为负)'), alt),
 			kvRow(L('垂直精度 (米)'), vacc),
+			kvRow(L('随机扰动半径 (米，0=关闭)'), radius),
 			kvRow(L('快捷预设'), presetRow),
 			kvRow(L('地形海拔'), altQueryBtn),
 			E('div', { 'class': 'cbi-page-actions' }, [
@@ -525,45 +541,7 @@ return view.extend({
 			])
 		], L('导入后按速度在轨迹上移动；iOS 每次查询都会取当前时刻的位置，无需在路由器上开定时器。'));
 
-		// ---------- 4) 描述文件 / iOS 侧 ----------
-		var profileMsg = E('span', {}, [ '' ]);
-		var host = (window.location && window.location.hostname) ? window.location.hostname : '';
-		var profileURL = 'http://' + host + '/wlocop-ca.mobileconfig';
-		var vpnServer = uci.get('wlocop', '@wlocop[0]', 'vpn_server') || '';
-
-		function reissue(mode) {
-			profileMsg.textContent = L('处理中…');
-			return fs.exec('/usr/bin/wlocop-reissue', [mode]).then(function (out) {
-				profileMsg.textContent = text(out) || L('完成');
-			}).catch(function (e) {
-				profileMsg.textContent = L('失败: ') + (e && e.message ? e.message : e);
-			});
-		}
-
-		var profilePanel = panel(L('iOS 描述文件 / IKEv2 VPN'), [
-			kvRow(L('描述文件下载地址'), E('span', {}, [
-				E('a', { 'href': profileURL, 'target': '_blank', 'rel': 'noreferrer' }, [ profileURL ])
-			])),
-			kvRow(L('VPN 服务端'), E('span', {}, [ String(vpnServer || '(未配置, 将取 LAN IP)') ])),
-			kvRow(L('VPN 账号'), E('span', {}, [ 'wlocop / wlocop（已内嵌到描述文件, 无需手输）' ])),
-			E('div', { 'class': 'cbi-page-actions' }, [
-				E('button', { 'class': 'cbi-button cbi-button-apply', 'click': function () { reissue('profile'); } },
-					[ L('重新生成描述文件') ]), ' ',
-				E('button', { 'class': 'cbi-button cbi-button-reset', 'click': function () { reissue('ca'); } },
-					[ L('重新签发 CA（需重装描述文件）') ]), ' ',
-				profileMsg
-			]),
-			E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
-				L('iPhone 三步: ① Safari 打开上面的地址安装描述文件（注意是 http, 不是 https, 443 已被 wlocop 占用）; ' +
-				  '② 设置 → 通用 → 关于本机 → 证书信任设置 → 开启 wlocop Root CA 完全信任; ' +
-				  '③ 设置 → VPN → 连接 wlocop VPN, 然后在室内打开「地图」触发网络定位。')
-			]),
-			E('div', { 'class': 'cbi-value cbi-value-last alert-message' }, [
-				L('该机制依赖 Apple 尚未封堵的行为, 仅 iOS ≤ 27 beta5 有效, 后续版本失效属正常。')
-			])
-		], L('「重新生成描述文件」沿用现有证书, iPhone 已信任则无需重装; 「重新签发 CA」会让旧根证书失效'));
-
-		// ---------- 5) 运行日志 ----------
+		// ---------- 4) 运行日志 ----------
 		var logBox = E('textarea', {
 			'class': 'cbi-input-textarea',
 			'readonly': 'readonly',
@@ -579,14 +557,14 @@ return view.extend({
 					'click': function () { window.location.reload(); }
 				}, [ L('刷新') ])
 			])
-		], L('仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写 WLOC 坐标” 即表示成功'));
+		], L('仅显示含 wlocop 的日志, 最新 60 行; 出现 “[patch] 已改写” 即表示改写成功'));
 
 		// form.Map 是 LuCI 的类实例, 不是 DOM 节点 —— 必须先 render() 拿到
 		// 真正的 mapEl 才能返回。直接 return m 的话, DOM.content() 会把它
 		// String() 成 "[Anonymous22Class] { ... }" 的类源码显示在页面上,
 		// 而且 UCI 表单压根没渲染出来（Save & Apply 也就成了空操作）。
 		return m.render().then(function (mapEl) {
-			return [ mapEl, statusPanel, coordPanel, routePanel, profilePanel, logPanel ];
+			return [ mapEl, statusPanel, coordPanel, routePanel, logPanel ];
 		});
 	}
 });

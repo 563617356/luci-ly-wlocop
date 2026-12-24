@@ -1,17 +1,18 @@
 config wlocop
 	option enabled '1'
-	# 手机连接的监听地址 (被 dnsmasq 劫持到此处)
+	# 手机连接的 TLS 拦截监听地址 (dnsmasq 已把 5 个定位域名劫持到本机;
+	# SNI 命中拦截域名才做 MITM, 其余域名按 SNI 直通源站)
 	option listen ':443'
-	# 解析真实 Apple 用的上游 DNS, 必须绕过本机 dnsmasq 劫持, 否则自连
+	# 解析真实源站用的上游 DNS, 必须绕过本机 dnsmasq 劫持, 否则会自连
 	option upstream_dns '1.1.1.1:53'
-	# 管理 API 监听地址 (LuCI / 选点页状态查询). 暴露到 LAN 前务必设置 admin_token
-	option admin_listen '127.0.0.1:8080'
+	# 可选 HTTP CONNECT 代理监听 (iPhone Wi-Fi 手动代理 / Surge 等链式代理); 留空关闭
+	option proxy_listen '0.0.0.0:8463'
+	# 选点页 / 设置 API 监听 (iPhone Safari 访问 http://<LAN IP>:8080/)
+	# 无鉴权, 请勿暴露到公网; admin_token 仅约束 /admin/* 管理接口
+	option admin_listen '0.0.0.0:8080'
 	option admin_token ''
-	# 证书/坐标持久化路径 (genca 首次启动自动生成)
-	option cert '/etc/wlocop/gs-loc.apple.com.crt'
-	option key '/etc/wlocop/gs-loc.apple.com.key'
+	# 坐标 / 轨迹持久化文件
 	option settings '/etc/wlocop/settings.json'
-	# IKEv2 VPN 服务端地址 (= 本机 LAN IP), 写入 iOS 描述文件。
-	# 留空时 wlocop-reissue 会自动取 network.lan.ipaddr。
-	# 改这里或改了 LAN IP 后, 需在界面点「重新生成描述文件」, 否则 iPhone 连不上 VPN。
-	option vpn_server '192.168.5.2'
+	option route '/etc/wlocop/route.json'
+	# 1 = 对照调试: 发送可解析的自签证书 (正常系统会直接拒绝), 仅排障用
+	option control '0'

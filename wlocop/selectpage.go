@@ -82,12 +82,12 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
 </div>
 <div class="panel">
   <div class="error-banner" id="errorBanner">
-    <b>模块未生效</b>
+    <b>定位改写未生效</b>
     请检查以下配置：<br>
-    1. 已安装并启用 WLOC 定位模块<br>
-    2. MITM 已开启且信任证书<br>
-    3. MITM 主机名包含 gs-loc.apple.com<br>
-    4. 当前网络已走代理
+    1. 路由器 wlocop 服务已启动（LuCI 查看运行状态）<br>
+    2. 本页从路由器 admin 端口打开，或手机已走路由器 DNS 劫持 / 代理<br>
+    3. 系统尚未修复 CVE-2026-114015（27.3.1 / 18.7.13 / 17.7.12 起不可用）<br>
+    4. 已在下方保存目标坐标并刷新定位
   </div>
   <div class="card">
     <h3>选择目标位置</h3>
@@ -102,6 +102,16 @@ body { font-family:-apple-system,system-ui,"SF Pro","Helvetica Neue",sans-serif;
         </select>
       </label>
       <div id="datumHint" style="flex:1;font-size:11px;color:var(--gray);line-height:1.4"></div>
+    </div>
+    <div class="input-row" style="margin-bottom:8px;align-items:flex-end">
+      <label style="font-size:12px;color:var(--gray);flex:1">
+        水平精度(m)
+        <input type="number" id="accInput" value="4" min="0" step="1" style="width:100%;margin-top:4px">
+      </label>
+      <label style="font-size:12px;color:var(--gray);flex:1">
+        扰动半径(m，0=关闭)
+        <input type="number" id="radiusInput" value="0" min="0" step="1" style="width:100%;margin-top:4px">
+      </label>
     </div>
     <div class="input-row" style="margin-bottom:8px;align-items:flex-end">
       <label style="font-size:12px;color:var(--gray);flex:1">
@@ -210,6 +220,13 @@ const I18N_EN = {
   '2. MITM 已开启且信任证书': '2. MITM enabled and certificate trusted',
   '3. MITM 主机名包含 gs-loc.apple.com': '3. MITM host includes gs-loc.apple.com',
   '4. 当前网络已走代理': '4. Current network goes through the proxy',
+  '1. 路由器 wlocop 服务已启动（LuCI 查看运行状态）': '1. Router wlocop service is running (check LuCI status)',
+  '2. 本页从路由器 admin 端口打开，或手机已走路由器 DNS 劫持 / 代理': '2. This page is opened from the router admin port, or the phone uses router DNS hijack / proxy',
+  '3. 系统尚未修复 CVE-2026-114015（27.3.1 / 18.7.13 / 17.7.12 起不可用）': '3. The OS is not patched for CVE-2026-114015 (unusable from 27.3.1 / 18.7.13 / 17.7.12)',
+  '4. 已在下方保存目标坐标并刷新定位': '4. Target coordinates saved below and location refreshed',
+  '定位改写未生效': 'Location rewrite inactive',
+  '水平精度(m)': 'Horizontal accuracy (m)',
+  '扰动半径(m，0=关闭)': 'Jitter radius (m, 0=off)',
   '选择目标位置': 'Pick a location',
   '点击地图或使用下方工具选择位置': 'Click the map or use the tools below',
   '输入坐标系': 'Input datum',
@@ -302,7 +319,7 @@ function initUiLang() {
   applyI18n();
 }
 
-const SAVE_API = 'https://gs-loc.apple.com/wloc-settings/save';
+const SAVE_API = '/wloc-settings/save';
 const FAV_KEY = 'wloc_favorites';
 let lat = 22.544577, lon = 113.94114;
 let selected = false;
@@ -529,7 +546,9 @@ function queryActive() {
       if (d.success && d.longitude && d.latitude) {
         activeLon = parseFloat(d.longitude);
         activeLat = parseFloat(d.latitude);
-        el.textContent = '经度 ' + activeLon.toFixed(6) + '  纬度 ' + activeLat.toFixed(6) + (d.accuracy ? '  精度 ' + d.accuracy + 'm' : '');
+        el.textContent = '经度 ' + activeLon.toFixed(6) + '  纬度 ' + activeLat.toFixed(6) + (d.accuracy ? '  精度 ' + d.accuracy + 'm' : '') + (d.randomRadius > 0 ? '  扰动 ' + d.randomRadius + 'm' : '');
+        const ri = document.getElementById('radiusInput'); if (ri) ri.value = Number(d.randomRadius) || 0;
+        const ai = document.getElementById('accInput'); if (ai && d.accuracy) ai.value = d.accuracy;
         renderFavs();
       } else {
         activeLon = null; activeLat = null;
@@ -565,7 +584,9 @@ async function save() {
   showError(false);
   try {
     const alt = document.getElementById('altAlt').value;
-    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=25' + '&altitude=' + alt + '&datum=' + currentDatum(), {
+    const acc = (document.getElementById('accInput') || {}).value || '4';
+    const radius = (document.getElementById('radiusInput') || {}).value || '0';
+    const r = await fetch(SAVE_API + '?lon=' + lon + '&lat=' + lat + '&acc=' + encodeURIComponent(acc) + '&altitude=' + encodeURIComponent(alt) + '&randomRadius=' + encodeURIComponent(radius) + '&datum=' + currentDatum(), {
       method: 'GET', mode: 'cors', cache: 'no-store'
     });
     const d = await r.json();
@@ -573,7 +594,7 @@ async function save() {
       activeLon = lon; activeLat = lat;
       btn.textContent = '\✓ 已储存'; btn.className = 'btn btn-primary success';
       document.getElementById('status').textContent = '\✓ 已写入: ' + lon.toFixed(6) + ', ' + lat.toFixed(6) + ' \· ' + new Date().toLocaleTimeString('zh-CN');
-      document.getElementById('activeValue').textContent = '经度 ' + lon.toFixed(6) + '  纬度 ' + lat.toFixed(6) + '  精度 25m';
+      document.getElementById('activeValue').textContent = '经度 ' + lon.toFixed(6) + '  纬度 ' + lat.toFixed(6) + '  精度 ' + acc + 'm' + (Number(radius) > 0 ? '  扰动 ' + radius + 'm' : '');
       renderFavs();
       toast('\✓ 坐标已写入设备，下次定位生效');
       setTimeout(() => { btn.textContent='储存到设备'; btn.className='btn btn-primary'; btn.disabled=false; }, 2500);

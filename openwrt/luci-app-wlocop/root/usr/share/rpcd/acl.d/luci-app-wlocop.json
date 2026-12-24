@@ -1,6 +1,6 @@
 {
   "luci-app-wlocop": {
-    "description": "Grants access to the WLOC virtual-location service configuration (UCI + local wlocop CLI for coordinates + profile regeneration + service restart)",
+    "description": "Grants access to the WLOC virtual-location service configuration (UCI + local wlocop CLI for coordinates/GPX + service restart)",
     "read": {
       "uci": [ "wlocop" ],
       "ubus": {
@@ -10,13 +10,10 @@
       },
       "file": {
         "/usr/bin/wlocop": [ "exec" ],
-        "/usr/bin/wlocop-reissue": [ "exec" ],
         "/etc/init.d/wlocop": [ "exec" ],
-        "/usr/sbin/swanctl": [ "exec" ],
         "/usr/bin/pgrep": [ "exec" ],
         "/sbin/logread": [ "exec" ],
         "/etc/wlocop/settings.json": [ "read" ],
-        "/etc/wlocop/ca.crt": [ "read", "stat" ],
         "/etc/wlocop/": [ "list", "stat" ]
       }
     },
@@ -29,9 +26,7 @@
       },
       "file": {
         "/usr/bin/wlocop": [ "exec" ],
-        "/usr/bin/wlocop-reissue": [ "exec" ],
         "/etc/init.d/wlocop": [ "exec" ],
-        "/usr/sbin/swanctl": [ "exec" ],
         "/usr/bin/pgrep": [ "exec" ],
         "/sbin/logread": [ "exec" ],
         "/etc/wlocop/settings.json": [ "read", "write" ],

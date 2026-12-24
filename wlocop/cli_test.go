@@ -14,13 +14,16 @@ func TestCliCoord(t *testing.T) {
 	dir := t.TempDir()
 	sp := filepath.Join(dir, "settings.json")
 
-	// set
-	os.Args = []string{"wlocop", "set", "-lat", "39.9042", "-lon", "116.4074", "-acc", "30", "-settings", sp}
+	// set (2.0: -random-radius 写入扰动半径)
+	os.Args = []string{"wlocop", "set", "-lat", "39.9042", "-lon", "116.4074", "-acc", "30", "-random-radius", "150", "-settings", sp}
 	runSetCli()
 	s := newStore(sp)
 	g := s.get()
 	if !g.Enabled || g.Latitude != 39.9042 || g.Longitude != 116.4074 || g.Accuracy != 30 {
 		t.Fatalf("set 不一致: %+v", g)
+	}
+	if g.RandomRadius != 150 {
+		t.Fatalf("randomRadius 未写入: %+v", g)
 	}
 
 	// get 输出可被 JSON 解析且字段正确
@@ -46,5 +49,30 @@ func TestCliCoord(t *testing.T) {
 	runClearCli()
 	if newStore(sp).get().Enabled {
 		t.Fatal("clear 后 Enabled 应为 false")
+	}
+}
+
+// TestStoreHotReload 验证 2.0 热刷新：运行中服务（store）能看到外部 CLI 写入/清除的坐标，
+// 无需重启进程（LuCI 保存坐标走 wlocop set CLI）。
+func TestStoreHotReload(t *testing.T) {
+	dir := t.TempDir()
+	sp := filepath.Join(dir, "settings.json")
+	live := newStore(sp) // 模拟运行中的服务进程
+	if live.get().Enabled {
+		t.Fatal("初始不应启用")
+	}
+
+	os.Args = []string{"wlocop", "set", "-lat", "22.5", "-lon", "113.9", "-acc", "25",
+		"-random-radius", "80", "-settings", sp}
+	runSetCli()
+	g := live.get()
+	if !g.Enabled || g.Latitude != 22.5 || g.Longitude != 113.9 || g.Accuracy != 25 || g.RandomRadius != 80 {
+		t.Fatalf("外部 CLI 写入未热刷新: %+v", g)
+	}
+
+	os.Args = []string{"wlocop", "clear", "-settings", sp}
+	runClearCli()
+	if live.get().Enabled {
+		t.Fatal("外部 CLI clear 后热刷新应停用")
 	}
 }

@@ -6,14 +6,14 @@ on:
       wlocop_version:
         description: WLOC OP release tag
         required: true
-        default: v1.0.0
+        default: v2.0.0
   push:
     tags:
       - 'v*'
 
 env:
   TZ: Asia/Shanghai
-  WLOCOP_VERSION: ${{ github.event.inputs.wlocop_version || 'v1.0.0' }}
+  WLOCOP_VERSION: ${{ github.event.inputs.wlocop_version || 'v2.0.0' }}
 
 jobs:
   prepare:
@@ -43,8 +43,14 @@ jobs:
 
           previous_tag="$(git tag --sort=-v:refname --merged HEAD | grep -v "^${tag_name}$" | head -n 1 || true)"
 
+          # 2.0 分支发布说明（分支名可用环境变量覆盖，默认 v2.0.0-special）
+          branch_name="${WLOCOP_BRANCH:-v2.0.0-special}"
           {
             echo "## WLOC OP (Apple WLOC 网络定位虚拟定位) ${pkg_version}"
+            echo
+            echo "> **分支说明**：本版本为 \`${branch_name}\` 分支发布，\`main\` 保持 v1 主线不变；2.0 不合并回 \`main\`。"
+            echo "> 获取方式：\`git fetch origin && git checkout ${branch_name}\`（或直接 \`git checkout ${tag_name}\`）。"
+            echo "> 移植部分仅在此声明来源于 **CVE-2026-114015** 公开 PoC。"
             echo
             echo "### 更新日志"
             echo
@@ -57,8 +63,9 @@ jobs:
             echo
             echo "### 安装包说明"
             echo
-            echo "- wlocop: 路由器端 Go 服务 (自签 CA + TLS 终结 + 反向代理真实 Apple + 改写 WLOC 坐标)。"
-            echo "- luci-app-wlocop: LuCI 配置界面 (服务 → WLOC 虚拟定位)，安装后可在路由器 Web 设经纬度。"
+            echo "- wlocop: 路由器端 Go 服务 (2.0 免 CA/免 VPN: 畸形叶证书 CVE-2026-114015 + 真实源站证书链 + SNI 分流 MITM + 改写 WLOC 坐标; 可选 HTTP CONNECT 代理)。"
+            echo "- luci-app-wlocop: LuCI 配置界面 (服务 → WLOC 虚拟定位)，安装后可在路由器 Web 设经纬度/精度/海拔/扰动半径，并管理 GPX 轨迹。"
+            echo "- 仅适用于尚未修复 CVE-2026-114015 的 iOS/iPadOS (已修复: 27.3.1 / 18.7.13 / 17.7.12 及之后)。"
             echo
             echo "### 包格式"
             echo

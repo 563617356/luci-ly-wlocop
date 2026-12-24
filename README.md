@@ -1,26 +1,63 @@
-# luci-ly-wlocop
+# luci-ly-wlocop · wlocop 2.0
 
-OpenWrt 路由器端 **Apple WLOC 网络定位虚拟定位**。把 [wloc](https://github.com/) 的「Apple 网络定位虚拟定位」能力移植到路由器：
-路由器自签 CA → 劫持 `gs-loc.apple.com` → TLS 终结 + 反向代理真实 Apple → 改写 WLOC 响应里的坐标。
+> **2.0 为独立分支 `v2.0.0-special`**（tag `v2.0.0`），`main` 保持 v1 主线不变，2.0 不合并回 `main`。从 `main` 切换：`git fetch origin && git checkout v2.0.0-special`。
 
-**iPhone 无需装任何代理 App**，全屋设备统一生效（仅改网络定位，GPS 强信号无效）。
+OpenWrt 路由器端 **Apple WLOC 网络定位虚拟定位**（iPhone 无需安装任何描述文件 / CA / VPN / 代理 App）。
 
-> 本项目是私有仓库，仅含源码与项目文件；预编译二进制见 [Releases](../../releases)，或自行按下方交叉编译。
+2.0 起改用 **CVE-2026-114015 畸形叶证书绕过 + 真实源站证书链**（移植部分来源于 CVE-2026-114015 公开披露）：
+路由器用 dnsmasq 把 5 个 Apple 网络定位域名劫持到本机 → `wlocop` 用畸形叶证书完成 TLS 终结 → 把真实源站证书链一并下发给 iPhone（未修复系统跳过畸形叶、校验真实链并通过）→ 反向代理真实 Apple 并改写 `/clls/wloc` 响应坐标。
+**不再需要** v1 的自签 Root CA、iOS 描述文件、strongSwan IKEv2 VPN，升级后旧证书/描述文件可直接弃用。
+
+> ⚠️ 仅适用于**尚未修复 CVE-2026-114015** 的 iOS / iPadOS（已实测未修复版本；**27.3.1 / 18.7.13 / 17.7.12 及之后已修复，不可用**）。
+> 仅改 Wi‑Fi / 基站网络定位（`gs-loc` 等返回值），不是 GPS 硬件定位；室外 GPS 信号强时会回到真实位置。
+> 请仅用于自己拥有或获明确授权的设备与网络。
+
+---
+
+## 2.0 更新要点
+
+| 项目 | v1.x | v2.0 |
+|---|---|---|
+| TLS 终结证书 | 路由器自签 CA + iPhone 安装信任描述文件 | **畸形叶证书 + 实时源站证书链**（免装 CA / 免描述文件 / 免 VPN） |
+| 拦截域名 | `gs-loc.apple.com`、`gs-loc-cn.apple.com` | **5 个**：两个 `gs-loc` + `gsp-ssl.ls.apple.com` + `bluedot.is.autonavi.com` + `bluedot.is.autonavi.com.gds.alibabadns.com` |
+| 接入方式 | dnsmasq 劫持 + IKEv2 VPN on‑demand | **dnsmasq 劫持（默认）**；可选 HTTP CONNECT 代理 `:8463`（Wi‑Fi 手动代理 / Surge 等链式代理）；`:443` 监听按 SNI 命中才 MITM、其余域名按 SNI 直通 |
+| 随机扰动 | 无 | **randomRadius**（每次响应在半径内均匀圆盘随机偏移，LuCI / 选点页 / API / CLI 均可设） |
+| 响应改写 | 嵌套 protobuf + gzip + 0x01/0x03 信封 | 保留原有质心平移 / 海拔 / 垂直精度 / 透传字段策略，**新增通用帧扫描与 raw 兜底**（来源于 CVE-2026-114015 公开 PoC） |
+| 选点页 | 经 MITM 在 `https://gs-loc.apple.com/wloc-ui/` | **admin 端口直接访问** `http://<LAN_IP>:8080/`（同一份页面，新增扰动半径/水平精度输入） |
+| 旧组件 | genca / swanctl.conf / wlocop-reissue | 已移除（无需 CA、无需 VPN） |
 
 ---
 
 ## 它是怎么工作的
 
 ```
-iPhone ──DNS 被劫持──> gs-loc.apple.com 解析到路由器 LAN IP
-iPhone ──HTTPS:443──> 路由器 wlocop (持 CA 签发的 gs-loc.apple.com 证书)
-wlocop ──真实请求转发──> 真·gs-loc.apple.com (走独立上游 DNS 1.1.1.1, 绕过本机劫持)
-真·Apple 返回 WLOC protobuf ──patchWloc() 改写坐标──> 回给 iPhone
+iPhone ──DNS 被 dnsmasq 劫持 5 个定位域名──> 路由器 LAN IP:443 (wlocop)
+iPhone ──TLS ClientHello(SNI=gs-loc.apple.com 等)──> wlocop 读取 SNI
+  ├─ 命中拦截域名：
+  │    1) 经独立上游 DNS (默认 1.1.1.1) 连真实源站，抓取并缓存真实证书链（1 小时）
+  │    2) TLS 握手下发 [畸形叶证书, 真实源站证书链...]
+  │    3) 未修复的 iOS：跳过无法解析的畸形叶 → 把第 2 张起当作 leaf 校验通过
+  │    4) HTTP/1.1 转发到真实源站；仅对 /clls/wloc 的 200 响应改写坐标
+  └─ 未命中：按 SNI 原样 TCP 透传到真实源站（不影响其它 HTTPS 流量）
 ```
 
-只动 `gs-loc.apple.com` / `gs-loc-cn.apple.com` 两个域名，不碰手机其它 HTTPS 流量（精准单域名劫持）。
+- 仅拦截下列 5 个域名，且仅改写 `/clls/wloc` 的响应，其余路径原样透传：
 
-**WLOC 响应结构**：`Location` message 的字段号取自上游 `BSSIDApp.pb.swift`（权威定义）：
+```text
+gs-loc.apple.com
+gs-loc-cn.apple.com
+gsp-ssl.ls.apple.com
+bluedot.is.autonavi.com
+bluedot.is.autonavi.com.gds.alibabadns.com
+```
+
+- 源站连接**拨号走独立上游 DNS**（`upstream_dns`，默认 `1.1.1.1:53`），绕过本机 dnsmasq 劫持，避免自连。
+- 上游连接**每次新建**（`DisableKeepAlives`），避免 Apple 边缘节点断开空闲连接导致 `POST /clls/wloc` 偶发 502。
+- 畸形叶证书：外层 `SEQUENCE` 仅保留 `TBSCertificate`（含 RSA 2048 公钥），省略 `signatureAlgorithm` / `signatureValue`。BoringSSL 仍能读公钥完成握手，Apple Security 解析失败后顺延校验紧随其后的真实源站证书。对照模式 `-control` 会发送结构完整的自签证书（正常系统直接拒绝），仅用于排障。
+
+### WLOC 响应结构（改写依据）
+
+`Location` message 字段号取自上游 `BSSIDApp.pb.swift`：
 
 | 字段 | 含义 | 编码 |
 |---|---|---|
@@ -36,73 +73,54 @@ wlocop ──真实请求转发──> 真·gs-loc.apple.com (走独立上游 DN
 - **海拔是字段 5，不是 4**（4 是 `unknown_value4`）。按顺序猜字段号会写坏数据。
 - **只有经纬度乘 1e8**，精度和海拔都是整数米直接写。
 
-改写即解析这些字段、用新值重编码、**其余字段原样透传**。
-
-字段 5、6 在 Apple 原始响应里通常不存在（那正是设备没上报的东西），所以必须用 `upsertVarintField` 追加而不是 `setVarintField` 改——后者遇到字段缺失会静默什么都不做。
-
+改写策略：解析 `field 2 = WifiDevice`（内部 `field 2 = Location`）与 `field 22/24 = AP/基站记录`（内部 `field 5 = Location`）里的全部 Location，先算真实坐标质心，再把每个 Location 平移 `fake + (real − center)`，**保留 AP 之间的相对几何**（避免几百个坐标全重合被 iOS 拒算），并 upsert 精度/海拔/垂直精度字段，其余字段原样透传。
 默认值与上游 `AppWLocLockParameters` 对齐：水平精度 4 m、垂直精度 10 m、海拔 480 m。
+
+响应可能是 gzip + 8 字节前缀 + 2 字节大端长度的信封（0x01 / 0x03 变体）或裸 protobuf；2.0 在原有信封快路径之外增加两级兜底：前 96 字节的通用帧扫描（`off+8` 处 uint16 长度）与 256 字节 raw protobuf 扫描。
 
 ---
 
 ## 目录结构
 
 ```
-wloc-op/
-├── wloc_patch.js            # 从原 wloc 提取的 protobuf 坐标改写逻辑 (纯函数, 已测试)
-├── test_wloc_patch.js       # 上述逻辑的正确性测试
-├── probe_wloc*.py           # 逆向提取 wloc.js 时的探查脚本 (过程记录)
-├── wlocop/                  # Go 服务主体 (纯标准库, 零第三方依赖)
-│   ├── main.go              # TLS 终结 + 反向代理 + patchWloc + 选点页托管 + get/set/clear CLI
-│   ├── main_test.go         # 改写逻辑 / genca 证书链 / 选点页协议 测试
-│   ├── cli_test.go          # CLI 坐标读写测试
-│   ├── coordtransform.go    # GCJ-02 <-> WGS-84 纠偏 (大陆多边形 + 港澳排除)
-│   ├── coordtransform_test.go # 纠偏正逆变换 / 境外透传 测试
-│   ├── elevation.go         # 地形海拔查询 (Open-Meteo 主 + OpenTopoData 兜底)
-│   ├── elevation_test.go    # 海拔查询 / 主备切换 / datum 转换 测试
-│   ├── gpx.go               # GPX 解析 + 按需轨迹插值 + 导入/状态/控制接口与 CLI
-│   ├── gpx_test.go          # GPX 解析 / 插值 / 循环模式 / 注入链路 测试
-│   ├── selectpage.go        # 内联的 Leaflet 选点页 HTML (提取自 wloc worker/src/page.js)
-│   ├── selectpage.html      # 选点页源文件 (供参考, 已被内联进 selectpage.go)
+luci-ly-wlocop/
+├── wlocop/                      # Go 服务主体 (纯标准库, 零第三方依赖)
+│   ├── main.go                  # 入口/flag、settings 存储、WLOC protobuf 改写、设置 API、CLI、本机 mux
+│   ├── attacker.go              # 畸形叶证书 / 对照组自签证书生成 (CVE-2026-114015)
+│   ├── clienthello.go           # TLS ClientHello 读取与 SNI 解析
+│   ├── mitm.go                  # 源站证书链缓存、:443 SNI 拦截、HTTP CONNECT 代理、转发改写、randomRadius 扰动、工具
+│   ├── coordtransform.go        # GCJ-02 <-> WGS-84 纠偏 (大陆多边形 + 港澳排除)
+│   ├── elevation.go             # 地形海拔查询 (Open-Meteo 主 + OpenTopoData 兜底)
+│   ├── gpx.go                   # GPX 解析 + 按需轨迹插值 + 导入/状态/控制接口与 CLI
+│   ├── selectpage.go            # 内联的 Leaflet 选点页 HTML (源文件 selectpage.html)
+│   ├── *_test.go                # 单元 / 端到端测试 (含畸形叶结构、SNI、MITM 改写、代理、扰动、GPX)
 │   └── go.mod
-└── openwrt/
-    ├── wlocop/              # OpenWrt 主包 (feeds/package/network/wlocop)
-    │   ├── Makefile         # 按 $(ARCH) 自动选 GO_ARCH (aarch64/arm/mips/mipsel/x86_64)
-    │   ├── files/           # etc/config, init.d, uci-defaults (CA 自签 + dnsmasq 劫持)
-    │   ├── src/             # 自包含 Go 源码副本 (ipk 编译用)
-    │   └── README.md        # 详细构建/安装/信任 CA/联调文档
-    └── luci-app-wlocop/     # LuCI 配置界面包 (feeds/package/luci/luci-app-wlocop)
-        ├── Makefile         # luci.mk
-        ├── root/usr/share/luci/menu.d/luci-app-wlocop.json
-        ├── root/usr/share/rpcd/acl.d/luci-app-wlocop.json
-        └── htdocs/luci-static/resources/view/wlocop.js
+├── openwrt/
+│   ├── wlocop/                  # OpenWrt 主包 (feeds/package/network/wlocop)
+│   │   ├── Makefile             # 按 $(ARCH) 自动选 GO_ARCH；版本 2.0.0
+│   │   ├── files/               # etc/config、init.d、uci-defaults (5 域名 dnsmasq 劫持)
+│   │   ├── src/                 # 自包含 Go 源码副本 (ipk 编译用, 与 wlocop/ 同步)
+│   │   └── README.md            # 构建/安装/联调文档
+│   └── luci-app-wlocop/         # LuCI 配置界面包 (服务 → WLOC 虚拟定位)
+│       ├── Makefile
+│       ├── root/usr/share/luci/menu.d/luci-app-wlocop.json
+│       ├── root/usr/share/rpcd/acl.d/luci-app-wlocop.json
+│       └── htdocs/luci-static/resources/view/wlocop.js
+├── .github/workflows/           # CI: 打 tag 交叉编译二进制 + OpenWrt 24.10 ipk / 25.12 apk
+└── DEPLOY.md                    # 部署与排障细节
 ```
 
 ---
 
-## 目标架构
+## 快速上手（路由器）
 
-代码架构无关（纯 Go 标准库）。Makefile 按 OpenWrt `$(ARCH)` 自动选 Go 目标：
+完整构建/安装见 `openwrt/wlocop/README.md` 与 `DEPLOY.md`。要点：
 
-| OpenWrt $(ARCH) | GO_ARCH | 说明 |
-|-----------------|---------|------|
-| aarch64         | arm64   | 64 位 ARM |
-| arm（armv8l/armv7l） | arm (GO_ARM=7) | 32 位 ARM，含 armv8l AArch32 |
-| mips（24Kc）    | mips (softfloat) | |
-| mipsel          | mipsle (softfloat) | |
-| x86_64          | amd64   | x86 软路由 |
-
-也可手动覆盖：`make package/network/wlocop/compile V=s GO_ARCH=arm64`。
-
----
-
-## 快速上手
-
-完整构建与安装步骤见 `openwrt/wlocop/README.md`（含 Mac 上 SDK 交叉编译 ipk、iPhone 信任 CA、选点页、LuCI 界面用法）。要点：
-
-1. **构建/部署**：Mac 上 `make` 出 `wlocop_*.ipk` + `luci-app-wlocop_*.ipk`，或 `scp` 仓库 Releases 里的预编译 `wlocop_arm` / `wlocop_arm64` 到路由器 `/usr/bin/wlocop`。
-2. **首次启动**：`/etc/init.d/wlocop enable && start` 自动生成 CA/叶子证书 + iOS 安装档，并把两个 `gs-loc` 域名劫持到 LAN IP。
-3. **iPhone 信任 CA**：Safari 开 `http://<LAN_IP>/wlocop-ca.mobileconfig` → 安装 → 设置里「证书信任设置」完全信任。
-4. **设坐标**：路由器 Web「服务 → WLOC 虚拟定位」，或手机开 `https://gs-loc.apple.com/wloc-ui/` 地图选点。
+1. **构建/安装**：安装 Releases 里的 `wlocop_*.ipk` + `luci-app-wlocop_*.ipk`（或 `apk`），或交叉编译单二进制 `wlocop_arm64` 放 `/usr/bin/wlocop`。
+2. **首次启动**：`/etc/init.d/wlocop enable && /etc/init.d/wlocop start`。`40_wlocop` 会自动把 5 个定位域名加入 dnsmasq `address=` 劫持到路由器 LAN IP 并重启 dnsmasq。
+3. **设坐标**：路由器 Web「服务 → WLOC 虚拟定位」，或 iPhone Safari 打开 `http://<LAN_IP>:8080/` 地图选点，保存即刻生效（服务读取同一份 `/etc/wlocop/settings.json`，无需重启）。
+4. **刷新定位**：iPhone 关闭「定位服务」→ 开飞行模式（确认 Wi‑Fi、蓝牙关闭）→ 等约 10 秒 → 关飞行模式 → 重新开「定位服务」。
+5. **可选代理模式**：若不想用 dnsmasq 劫持（或 iPhone 开了 DoH/专用代理），iPhone Wi‑Fi 手动代理设 `路由器 LAN IP:8463` 即可（只 MITM 这 5 个域名，其余直通）。
 
 ---
 
@@ -110,23 +128,21 @@ wloc-op/
 
 ```sh
 cd wlocop
-go test ./...                 # 改写逻辑 / genca 证书链 / 选点页协议 / CLI 坐标 全部测试
+go test ./...      # 改写 / 畸形叶 / SNI / MITM 端到端 / CONNECT 代理 / 扰动 / GPX / 纠偏 / 海拔
+go vet ./...
 ```
 
----
-
-## 设置虚拟定位
+## 命令行
 
 ```sh
 # 完整参数（推荐）
-wlocop set --lat=39.9042 --lon=116.4074 \
-           --acc=4 --altitude=480 --vacc=10
+wlocop set --lat=39.9042 --lon=116.4074 --acc=4 --altitude=480 --vacc=10 --random-radius=0
 
-# 只给经纬度，其余走默认值（水平 4 / 垂直 10 / 海拔 480）
+# 只给经纬度，其余走默认值（水平 4 / 垂直 10 / 海拔 480 / 扰动 0）
 wlocop set --lat=39.9042 --lon=116.4074
 
-# 低于海平面的负海拔是合法的
-wlocop set --lat=-33.8688 --lon=151.2093 --altitude=-58 --acc=5 --vacc=8
+# 随机扰动：每次 WLOC 响应在目标点 300m 半径圆盘内随机偏移
+wlocop set --lat=39.9042 --lon=116.4074 --random-radius=300
 
 # 从高德/腾讯地图复制的 GCJ-02 坐标：先纠偏成 WGS-84 再写入
 wlocop set --lat=39.9109 --lon=116.4038 --datum gcj02
@@ -136,236 +152,88 @@ wlocop elevation --lat=39.9087 --lon=116.3975
 
 # GPX 轨迹模拟：导入后按速度在轨迹上移动
 wlocop gpx import --file=/path/to/route.gpx --speed=10 --mode=loop
-wlocop gpx play                    # 开始 / 重播（导入后需 play 才生效）
-wlocop gpx pause                   # 暂停
-wlocop gpx resume                  # 继续
-wlocop gpx status                  # 看当前轨迹位置（JSON）
-wlocop gpx stop                    # 停止，但保留轨迹可重播
-wlocop gpx clear                   # 删除轨迹文件
-wlocop gpx import --file=/path/to/route.gpx --use-time  # 按 GPX 原始时间戳回放（忽略 --speed）
+wlocop gpx play | pause | resume | stop | clear | status
+wlocop gpx import --file=/path/to/route.gpx --use-time   # 按 GPX 原始时间戳回放
 
-wlocop get                     # 看当前生效值
+wlocop get                     # 看当前生效值 (JSON)
 wlocop clear                   # 停用改写并删除持久化文件
 ```
 
-写入的落地文件是 `/etc/wlocop/settings.json`，LuCI 界面与选点页
-（`/wloc-ui/`）改的都是这一份。
+写入落地文件 `/etc/wlocop/settings.json`（`lat/lon/accuracy/altitude/vertical_accuracy/randomRadius/enabled`）。
+**坐标系**：WLOC 响应按 WGS-84 解释经纬度；国内地图常给出 GCJ-02，`--datum gcj02` 会先纠偏，`auto` 按中国大陆边界自动判定，港澳与境外原样透传。旧调用不传 `--datum` 按 WGS-84 处理。
 
-**坐标系**：WLOC 响应按 WGS-84 解释经纬度，而国内地图（高德/腾讯）给出的点通常是 GCJ-02，
-直接写入会产生约 500 m 的系统性偏移。`--datum gcj02` 会先纠偏；`auto` 按中国大陆边界自动判定，
-港澳与境外坐标原样透传。选点页切到高德图层时会自动按 GCJ-02 解释。
-旧调用不传 `--datum` 时按 WGS-84 处理，行为不变。
+### 服务启动参数
+
+| 参数 | 默认值 | 说明 |
+|---|---|---|
+| `-listen` | `:443` | TLS 拦截监听（dnsmasq 劫持入口）。SNI 命中 5 个定位域名则 MITM，其余按 SNI 直通；空字符串关闭 |
+| `-proxy-listen` | 空（UCI 默认 `0.0.0.0:8463`） | 可选 HTTP CONNECT 代理监听；空字符串关闭 |
+| `-admin-listen` | `0.0.0.0:8080` | 选点页 / 设置 API 监听；空字符串关闭 |
+| `-admin-token` | 空 | 仅约束 `/admin/*` 管理 API |
+| `-upstream-dns` | `1.1.1.1:53` | 解析真实源站用的上游 DNS（绕过本机劫持）+ 抓取源站证书链 |
+| `-settings` / `-route` | `/etc/wlocop/settings.json` / `route.json` | 持久化文件 |
+| `-control` | `false` | 对照调试：发送可解析的自签证书（正常系统会拒绝） |
+| `-lan-ip` | 自动探测 | 覆盖 LAN IP（日志提示 / 页面域名识别）；init.d 会传当前 LAN IP |
 
 ---
 
 ## HTTP 接口
 
-`gs-loc.apple.com/wloc-settings/save`（需经本机代理访问）：
+设置 API 同时挂载在 admin 端口与 gs-loc MITM 链路上，兼容 v1 路径 `/wloc-settings/save` 与兼容别名 `/reloc-settings/save`（`GET`/`OPTIONS`，返回 JSON + CORS `*`）：
 
-### `?action=save`
+| 请求 | 说明 |
+|---|---|
+| `?lat=..&lon=..&acc=25&altitude=480&vacc=10&randomRadius=0&datum=wgs84` | 保存坐标（`action` 缺省为 save）。支持 `lat/latitude`、`lon/longitude`、`acc/accuracy`、`vacc/vertical_accuracy`、`radius/randomRadius`。省略 `randomRadius` 时保留原值；海拔可为负；越界返回 `{"success":false,"error":...}` |
+| `?action=query` | 查询当前坐标：`{"success":true,"latitude":..,"longitude":..,"accuracy":..,"altitude":..,"vertical_accuracy":..,"randomRadius":..}`；未启用返回 `{"success":false}` |
+| `?action=clear` | 停用改写并删除 `settings.json`，返回 `{"success":true}` |
 
-| 参数 | 说明 | 缺省 |
-|---|---|---|
-| `lat` / `lon` | 经纬度，**必填** | — |
-| `datum` | 输入坐标系：`wgs84` / `gcj02` / `auto` | `wgs84` |
-| `accuracy` 或 `acc` | 水平精度（米） | 4 |
-| `altitude` | 海拔（米，**可为负**） | 480 |
-| `vertical_accuracy` 或 `vacc` | 垂直精度（米） | 10 |
+其他接口（admin 端口与 MITM 本地应答共用）：
 
-省略后三个时沿用默认值，旧版只传 `lat`/`lon`/`acc` 的调用照常工作。
-范围校验：海拔 ±10000000，精度 0–100000，越界返回 `{"success":false,"error":...}`。
-
-### `?action=query`
-
-```json
-{"success":true,"latitude":31.2304,"longitude":121.4737,
- "accuracy":4,"altitude":480,"vertical_accuracy":10}
-```
-
-未启用时返回 `{"success":false}`。
-
-### `?action=clear`
-
-停用改写并删除 `settings.json`，返回 `{"success":true}`。
+| 路径 | 说明 |
+|---|---|
+| `GET /`、`GET /wloc-ui/` | 选点页（Leaflet，内嵌 zh/en） |
+| `GET /healthz` | `ok` |
+| `GET /wloc-settings/elevation?lat=..&lon=..&datum=..` | 地形海拔查询（Open-Meteo 主 + OpenTopoData 兜底，单次超时 3 s），失败不影响改写 |
+| `POST /wloc-settings/gpx/import?speed=10&mode=loop&use_time=0` | body 为 GPX XML；返回 `{success,name,points,distance_m,...}` |
+| `GET /wloc-settings/gpx/status` | 轨迹状态 |
+| `POST /wloc-settings/gpx/control?action=play|pause|resume|stop|seek|clear` | 播放控制（`seek` 另需 `progress=0..1`） |
+| `GET /admin/set?...`、`GET /admin/status` | 旧管理 API（令牌：`?token=` 或 `X-Token`） |
 
 ---
 
 ## 地形海拔查询
 
-`gs-loc.apple.com/wloc-settings/elevation`（选点页「查询真实海拔」按钮走这里；LuCI 走 `wlocop elevation` CLI）：
-
-| 参数 | 说明 | 缺省 |
-|---|---|---|
-| `lat` / `lon` | 经纬度，**必填** | — |
-| `datum` | 输入坐标系，同 save | `wgs84` |
-
-```json
-{"success":true,"altitude":44.4,"source":"open-meteo"}
-```
-
-数据源为 Open-Meteo Elevation API，失败时回退 OpenTopoData ASTER30M，均免费无需 API Key，单次超时 3 秒。两个源都不可用时返回 `{"success":false,"error":...}`，界面保留原值。这是 best-effort 辅助功能，查询失败不影响坐标改写；选点页和 LuCI 查询成功后会自动把结果填入海拔输入框。
-
----
+数据源为 Open-Meteo Elevation API，失败时回退 OpenTopoData ASTER30M，均免费无需 API Key，单次超时 3 秒；两个源都不可用时返回 `{"success":false,"error":...}`，界面保留原值并提示。选点页和 LuCI 查询成功后自动填入海拔输入框。
 
 ## GPX 轨迹模拟
 
-WLOC 是**按需查询**协议：iOS 每次请求 `/clls/wloc` 时服务端才返回坐标。因此这里不需要在路由器上开定时器推送位置，而是在每次查询时按「播放起点 + 经过时间」在 GPX 折线上插值出当前坐标，注入 WLOC 响应。没有查询请求时时间照样流逝，位置按真实时间推进。
+WLOC 是**按需查询**协议：iOS 每次请求 `/clls/wloc` 时才按「播放起点 + 经过时间」在 GPX 折线上插值出当前坐标注入响应；没有查询时时间照样流逝。轨迹播放中时其坐标覆盖静态坐标，`stop` 后回退到 `settings.json`；轨迹不修改静态坐标本身。落地文件 `/etc/wlocop/route.json`。
 
-**落地文件**：`/etc/wlocop/route.json`（与 `settings.json` 分开）。轨迹播放中时其坐标会覆盖静态坐标；`stop` 后回退到 `settings.json` 的值。轨迹**不会修改静态坐标本身**，两者互不干扰。
-
-### 用法
-
-- **选点页**（`/wloc-ui/`）：卡片「GPX 轨迹模拟」选文件 → 导入即自动播放；可设速度、推进方式、循环模式，实时显示进度。
-- **LuCI**：面板「GPX 轨迹模拟」粘贴 GPX XML → 导入并开始播放；同样支持播放/暂停/继续/停止/清空。
-- **CLI**：`wlocop gpx ...`（见上文「设置虚拟定位」）。
-
-### 推进方式
-
-| 方式 | 说明 |
-|---|---|
-| **按速度**（默认） | 经过时间 × 速度 = 已走距离，按大圆距离在折线上插值。界面/CLI 填的速度始终生效。 |
-| **按 GPX 时间** | GPX 点带 `<time>` 时，把经过时间映射到原始时间轴回放。需显式选「按 GPX 时间」或 CLI `--use-time`。 |
-
-### 循环模式
-
-- `loop`：走到终点后从头循环
-- `pingpong`：到终点后反向折返
-- `once`：走到终点停住（状态里 `finished:true`）
-
-解析兼容 GPX 1.0/1.1，优先级 `trkpt > rtept > wpt`，20 MB / 2000 顶点上限，坏点跳过。GPX 规范固定 WGS-84，导入时**不做 datum 纠偏**；若手里的 GPX 实际是 GCJ-02 导出的，需先自行转换。
-
-### HTTP 接口
-
-| 路径 | 方法 | 说明 |
-|---|---|---|
-| `/wloc-settings/gpx/import?speed=10&mode=loop&use_time=0` | POST | body 为 GPX XML；返回 `{success,name,points,distance_m,...}` |
-| `/wloc-settings/gpx/status` | GET | 返回 `{active,finished,paused,name,progress,lat,lon,altitude,...}` |
-| `/wloc-settings/gpx/control?action=play` | POST | `action` 可为 `play` / `pause` / `resume` / `stop` / `seek` / `clear`；`seek` 另需 `progress=0..1` |
+- 推进方式：**按速度**（经过时间 × 速度，默认）/ **按 GPX 时间**（`--use-time`，需 GPX 点带 `<time>`）。
+- 循环模式：`loop` 循环 / `pingpong` 往返 / `once` 单次（到终点停住 `finished:true`）。
+- 解析兼容 GPX 1.0/1.1，优先级 `trkpt > rtept > wpt`，20 MB / 2000 顶点上限，坏点跳过。GPX 规范固定 WGS-84，导入不做 datum 纠偏。
 
 ---
 
 ## 多语言界面
 
-LuCI 与选点页都内置 `zh/en` 字典，默认跟随浏览器语言，也可在「运行状态」（LuCI）或页面顶部语言下拉（选点页）切换，选择存 localStorage。
-
-LuCI 原生 `_()` 依赖编译后的 po/lmo，而本包 `Build/Compile` 为空（未接 po 编译链），英文环境会退化成中文原文，因此这里用前端字典兜底。中文为默认语言，未翻译到的词条回退中文原文。
+LuCI 与选点页都内置 `zh/en` 字典，默认跟随浏览器语言，可在 LuCI「运行状态」或选点页顶部切换（localStorage 持久化）。中文为默认，未翻译词条回退中文原文。
 
 ---
 
-## 真机联调记录（ImmortalWrt 25 aarch64 / IPQ60xx）
+## 已知限制与排障
 
-实测环境：`ImmortalWrt 25.12-SNAPSHOT`，`aarch64_cortex-a53`（qualcommax/ipq60xx），LAN `192.168.5.2`。
-
-手动部署（不装 ipk，直接 scp 预编译二进制）：
-
-```sh
-scp wlocop_arm64 root@192.168.5.2:/usr/bin/wlocop
-ssh root@192.168.5.2
-chmod 0755 /usr/bin/wlocop
-wlocop genca -out /etc/wlocop -www /www        # 生成 CA/叶子证书 + /www/wlocop-ca.mobileconfig
-wlocop set --lat=39.9042 --lon=116.4074 --acc=25   # 先写坐标, 使服务启动即生效
-setsid wlocop -listen :443 -upstream-dns 1.1.1.1:53 >/tmp/wlocop.log 2>&1 </dev/null &
-# dnsmasq 劫持
-uci add_list dhcp.@dnsmasq[0].address='/gs-loc.apple.com/192.168.5.2'
-uci add_list dhcp.@dnsmasq[0].address='/gs-loc-cn.apple.com/192.168.5.2'
-uci commit dhcp && /etc/init.d/dnsmasq restart
-```
-
-联调中踩到 / 确认的点：
-
-- **交叉编译必须是 ELF**：Windows 上 `go build` 默认 `GOOS=windows` 会编出 PE（`MZ` 头），路由器报 `Exec format error`。必须用 `export GOOS=linux GOARCH=arm64`（CI 与 `Makefile` 已正确处理，Makefile 走 SDK 自带 go 默认即 linux）。
-- **`:443` 空闲**：该机 uhttpd 只监听 `:80`（未开 HTTPS），wlocop 直接监听 `:443` 无冲突。
-- **运行时坐标不热刷新**：wlocop 仅在启动时 `newStore` 读一次 `settings.json`。`wlocop set` 是外部进程写文件，**需重启服务才生效**（`pkill -f 'wlocop -listen'; setsid wlocop ...`）；选点页 `https://gs-loc.apple.com/wloc-ui/` 是运行时同进程写坐标，即时生效。
-- **openssl s_client 测试假象**：`printf ... | openssl s_client` 因 stdin 立即 EOF 会过早断连，表现为 `/clls/wloc` 报 `context canceled`、选点页看似无响应——这**不是服务故障**（proxy 已连上真实 Apple）。正确验证用 `(printf '...'; sleep 3) | openssl s_client` 或 `uclient-fetch`。坐标查询 `GET /wloc-settings/save?action=query` 返回 `{"success":true,"latitude":...,"longitude":...}` 即证明 HTTP 层与坐标持久化正常。
-- **dnsmasq 劫持生效**：`nslookup gs-loc.apple.com 127.0.0.1` → `192.168.5.2`。wlocop 上游走独立 DNS `1.1.1.1`，绕过本机劫持，不会自连。
-
-验证结果：TLS 终结正确（证书 `CN=gs-loc.apple.com`，由 `wlocop Root CA` 签发）、坐标查询 API `200`、路由器直连真实 `gs-loc.apple.com:443` TLS 可达（proxy 上游链路 OK）、DNS 劫持生效。端到端坐标改写需 iPhone 安装并信任 CA 后触发真实 WLOC 请求验证。
-
-持久化：上述为 `setsid` 手动启动，路由器重启会丢失。建议装 CI 产出的 ipk（`make` 出 `wlocop_*.ipk` + `luci-app-wlocop_*.ipk`），走 procd `init.d` 自动 genca + 劫持 + 保活。
-
----
-
-## 已知限制
-
-- 仅改网络定位（WiFi/基站），GPS 强信号时无效。
-- 仅拦截 `gs-loc.apple.com` / `gs-loc-cn.apple.com`。
-- CA 证书需手动在每台 iPhone 安装并完全信任。
-- 苹果未对 `gs-loc.apple.com` 做证书固定（Surge 模块可用即证明），MITM 技术可行。
-- **iOS 受信任资产版本**：已知版本 `1014` 会使这类 `gs-loc` 网络定位改写失效（证书信任本身仍正常）。若升级系统后定位不再变化，请先核对系统版本与受信任资产版本，不要误判为服务故障；规避方法见下节。
-
-### 规避「受信任资产 1014」
-
-苹果自 2026-11-04 前后通过 MobileAsset 下发 `PKITrustStore` 资产（`_ContentVersion = 1014`），新增了对 `gs-loc.apple.com` / `gs-loc-cn.apple.com` 的 AppleIssued 证书固定规则。它**不依赖系统大版本更新**，老系统同样会中招；而一旦设备已经升到 1014，屏蔽域名无法让它回退，必须先恢复出厂设置。
-
-下发端点（macOS 实证，iOS 使用同一套 MobileAsset 框架）：
-
-- `gdmf.apple.com/v2/assets` — 版本通告
-- `updates.cdn-apple.com` — 资产包下载
-
-**操作顺序（时间窗很关键）**
-
-1. 恢复出厂设置，回到旧的受信任资产版本（例如 1013）。
-2. **尽快**装好代理并导入下方规则、开启代理；恢复出厂后放任联网，很快会被静默升到 1014。
-3. 核对：设置 → 通用 → 关于本机 → 证书信任设置，「受信任资产版本」应停在旧值。
-4. 定期回该页面复查；一旦变成 1014，MITM 改写失效，需从第 1 步重来。
-
-下列规则已包含 CDN 别名（`gdmf.v.aaplimg.com` / `mesu.g.aaplimg.com`），避免请求走边缘节点绕过屏蔽。
-
-Surge / Stash 规则：
-
-```text
-DOMAIN-SUFFIX,gdmf.apple.com,REJECT
-DOMAIN-SUFFIX,gdmf.v.aaplimg.com,REJECT
-DOMAIN-SUFFIX,gdmf-ados.apple.com,REJECT
-DOMAIN-SUFFIX,mesu.apple.com,REJECT
-DOMAIN-SUFFIX,mesu.g.aaplimg.com,REJECT
-DOMAIN-SUFFIX,gsra.apple.com,REJECT
-DOMAIN-SUFFIX,xp.apple.com,REJECT
-DOMAIN-SUFFIX,updates.cdn-apple.com,REJECT
-DOMAIN-SUFFIX,updates-http.cdn-apple.com,REJECT
-DOMAIN-SUFFIX,appldnld.apple.com,REJECT
-DOMAIN-SUFFIX,secure-appldnld.apple.com,REJECT
-DOMAIN-SUFFIX,swcdn.apple.com,REJECT
-DOMAIN-SUFFIX,swscan.apple.com,REJECT
-DOMAIN-SUFFIX,swdist.apple.com,REJECT
-DOMAIN-SUFFIX,swdownload.apple.com,REJECT
-DOMAIN-SUFFIX,skl.apple.com,REJECT
-DOMAIN-SUFFIX,oscdn.apple.com,REJECT
-DOMAIN-SUFFIX,osrecovery.apple.com,REJECT
-DOMAIN-SUFFIX,wkms-public.apple.com,REJECT
-```
-
-Quantumult X / Loon 写法（放在 `[filter_local]` 段）：
-
-```text
-host,gdmf.apple.com,REJECT
-host,gdmf.v.aaplimg.com,REJECT
-host,gdmf-ados.apple.com,REJECT
-host,mesu.apple.com,REJECT
-host,mesu.g.aaplimg.com,REJECT
-host,gsra.apple.com,REJECT
-host,xp.apple.com,REJECT
-host,updates.cdn-apple.com,REJECT
-host,updates-http.cdn-apple.com,REJECT
-host,appldnld.apple.com,REJECT
-host,secure-appldnld.apple.com,REJECT
-host,swcdn.apple.com,REJECT
-host,swscan.apple.com,REJECT
-host,swdist.apple.com,REJECT
-host,swdownload.apple.com,REJECT
-host,skl.apple.com,REJECT
-host,oscdn.apple.com,REJECT
-host,osrecovery.apple.com,REJECT
-host,wkms-public.apple.com,REJECT
-```
-
-**副作用与边界**
-
-- 这些域名同时承担系统/附加组件更新，屏蔽后设备将无法检查或安装系统更新（这也是目的）；通过 iPhone 给配对 Apple Watch 升级也会受影响。
-- 只能阻断**新下发**，不能降级已安装的 1014；所谓「刷新定位流程」救不了已升级的设备。
-- 社区反馈 iOS 27 正式版还有额外的 TLS/MITM 限制，单靠这组域名规则未必够用。
-- 该信息来自社区对下发通道的逆向验证，并非 Apple 官方行为保证；请以设备上「受信任资产版本」的实际读数为准。
+- 仅改网络定位（Wi‑Fi/基站），GPS 强信号时无效；仅拦截上述 5 个域名。
+- **iOS 受信任资产 1014**（2026‑11‑04 前后通过 MobileAsset 下发）会新增 `gs-loc` 证书固定规则，令此类 MITM 失效；规避方式（屏蔽下发通道）见 v1 文档历史记录或 `git log`，但**已升到 1014 的设备只能恢复出厂后再操作**。
+- **CVE 已修复系统**（iOS/iPadOS 27.3.1、18.7.13、17.7.12 及之后）：TLS 握手会被系统直接拒绝，无法通过配置绕过；可用 `-control` 对照验证。
+- 选点页 / 设置 API **无鉴权**：`admin_listen` 默认监听 LAN，请勿暴露到公网；`admin_token` 只约束 `/admin/*`。
+- 排障日志关键字（`logread -e wlocop` / LuCI 运行日志）：
+  - `[tls] 使用畸形证书 MITM（真实证书链 N 张）` → SNI 命中且抓到源站链；
+  - `[tls] 握手成功 ...` → TLS 层通过；
+  - `[patch] 已改写 WLOC ... 扰动=..m` → 改写成功；
+  - 只有 `TLS 握手失败` → 系统可能已修复 CVE，或 `-control` 模式开了；
+  - 从未出现 MITM 日志 → dnsmasq 劫持未生效或手机未走路由器 DNS / 代理。
 
 ## License
 
-MIT
+MIT。2.0 中移植的部分（畸形叶证书绕过、通用帧扫描兜底、`randomRadius` 扰动、5 域名列表等）仅在此声明来源于 **CVE-2026-114015** 公开 PoC。

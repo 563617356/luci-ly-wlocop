@@ -1,77 +1,31 @@
 #!/bin/sh /etc/rc.common
-# wlocop - Apple WLOC 网络定位改写服务 (procd)
+# wlocop 2.0 - Apple WLOC 网络定位改写服务 (procd)
+# 免装 CA: 引擎每次启动在内存中生成畸形叶证书密钥, 无需持久化任何证书文件。
 USE_PROCD=1
 START=99
 STOP=10
 
 NAME=wlocop
 PROG=/usr/bin/wlocop
-CERTDIR=/etc/wlocop
 
 get_conf() {
 	config_load "$NAME"
 	config_get ENABLED  "$NAME" enabled      '1'
 	config_get LISTEN   "$NAME" listen        ':443'
-	config_get CERTPATH "$NAME" cert          "$CERTDIR/gs-loc.apple.com.crt"
-	config_get KEYPATH  "$NAME" key           "$CERTDIR/gs-loc.apple.com.key"
-	config_get SETTINGS "$NAME" settings      "$CERTDIR/settings.json"
+	config_get PROXY    "$NAME" proxy_listen  '0.0.0.0:8463'
 	config_get UPDNS    "$NAME" upstream_dns  '1.1.1.1:53'
-	config_get ADMLIST  "$NAME" admin_listen  '127.0.0.1:8080'
+	config_get ADMLIST  "$NAME" admin_listen  '0.0.0.0:8080'
 	config_get ADMTOKEN "$NAME" admin_token   ''
-	config_get VIP      "$NAME" vip           '10.7.0.1/32'
-	config_get VIPDEV   "$NAME" vip_dev       'br-lan'
-}
+	config_get SETTINGS "$NAME" settings      '/etc/wlocop/settings.json'
+	config_get ROUTE    "$NAME" route         '/etc/wlocop/route.json'
+	config_get CONTROL  "$NAME" control       '0'
 
-# 每次启动都跑一次 genca(内部自判断是否需要重新生成 / 迁移), 负责:
-#   1) 首次启动: 生成自签 CA + 叶子证书 + iOS 安装档
-#   2) 叶子有效期超过 iOS 825 天硬上限: 自动重签(沿用同一 CA, iPhone 无需重装描述文件)
-#   3) LAN IP 换网段: 自动清理旧 IP 的残留 mobileconfig, 避免装到旧版
-#
-# 注意 —— 不再写成 "[ -f ca.crt ] && return"。那个短路写法会让上面 2/3 两种情况
-# 永远修不了: 旧会在那里, 用户反复重启也还是旧证书。
-ensure_certs() {
-	mkdir -p "$CERTDIR"
-
-	# 当前 LAN IP 与 uhttpd 实际监听端口, 交给 genca 做残留识别
-	local LANIP UPORT
-	# 注意: 部分固件的 network.lan.ipaddr 会带掩码写成 "192.168.5.2/24",
-	# 必须剥掉 /xx 才能用作 IP SAN, 否则叶子证书会静默丢掉 IP SAN、IKEv2 连不上。
+	# 当前 LAN IP: 优先 network.lan.ipaddr (可能带 /24 掩码, 必须剥掉),
+	# 否则从 br-lan 取; 都取不到就不传 -lan-ip, 由程序自动探测。
 	LANIP=$(uci -q get network.lan.ipaddr)
 	LANIP=${LANIP%%/*}
 	[ -z "$LANIP" ] && LANIP=$(ip -4 addr show dev br-lan 2>/dev/null \
 		| sed -n 's#.*inet \([0-9.]*\)/.*#\1#p' | head -1)
-	UPORT=$(uci -q get uhttpd.main.listen_http | head -1)
-	[ -z "$UPORT" ] && UPORT='80'
-
-	# 取不到 LAN IP 时不传 -server, 以免每次启动都误判成"IP 变了"而反复重签叶子
-	if [ -z "$LANIP" ]; then
-		logger -t "$NAME" "警告: 取不到 LAN IP, 本次跳过 IP SAN 校验"
-		WLOCOP_MIGRATE_PORT="$UPORT" "$PROG" genca -out "$CERTDIR" -www /www -leaf-days 800 2>&1 \
-			| while read -r line; do logger -t "$NAME" "$line"; done
-		return 0
-	fi
-
-	logger -t "$NAME" "校验证书/描述文件 (lan=$LANIP port=$UPORT) ..."
-	WLOCOP_MIGRATE_PORT="$UPORT" "$PROG" genca -out "$CERTDIR" -www /www \
-		-server "$LANIP" -local-ip "$LANIP" -leaf-days 800 2>&1 \
-		| while read -r line; do logger -t "$NAME" "$line"; done
-	return 0
-}
-
-# 隧道专用 VIP: 必须与 LAN 网段错开, 否则 iOS 不装 utun 路由(详见 swanctl.conf 注释)
-ensure_vip() {
-	[ -z "$VIP" ] && return 0
-	ip addr show dev "$VIPDEV" 2>/dev/null | grep -q " ${VIP%%/*}/" && return 0
-	ip addr add "$VIP" dev "$VIPDEV" 2>/dev/null \
-		&& logger -t "$NAME" "已挂载隧道 VIP $VIP dev=$VIPDEV" \
-		|| logger -t "$NAME" "挂载 VIP $VIP 失败(继续启动)"
-	return 0
-}
-
-drop_vip() {
-	[ -z "$VIP" ] && return 0
-	ip addr del "$VIP" dev "$VIPDEV" 2>/dev/null
-	return 0
 }
 
 start_service() {
@@ -80,30 +34,24 @@ start_service() {
 		logger -t "$NAME" "服务已禁用 (enabled=0)"
 		return 1
 	}
-	ensure_certs || {
-		logger -t "$NAME" "证书生成失败, 无法启动"
-		return 1
-	}
-	ensure_vip
+	mkdir -p /etc/wlocop
+
 	procd_open_instance "$NAME"
 	procd_set_param command "$PROG" \
 		-listen "$LISTEN" \
-		-cert "$CERTPATH" \
-		-key "$KEYPATH" \
-		-settings "$SETTINGS" \
 		-upstream-dns "$UPDNS" \
 		-admin-listen "$ADMLIST" \
-		-admin-token "$ADMTOKEN"
+		-admin-token "$ADMTOKEN" \
+		-settings "$SETTINGS" \
+		-route "$ROUTE"
+	[ -n "$PROXY" ] && procd_append_param command -proxy-listen "$PROXY"
+	[ -n "$LANIP" ] && procd_append_param command -lan-ip "$LANIP"
+	[ "$CONTROL" = "1" ] && procd_append_param command -control
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
-	logger -t "$NAME" "已启动: listen=$LISTEN upstream=$UPDNS vip=$VIP"
-}
-
-stop_service() {
-	get_conf
-	drop_vip
+	logger -t "$NAME" "已启动: listen=$LISTEN proxy=$PROXY upstream=$UPDNS admin=$ADMLIST lan=$LANIP control=$CONTROL"
 }
 
 service_triggers() {
